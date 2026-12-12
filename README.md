@@ -149,6 +149,25 @@ Then, in game, as an operator of level 2 or above:
 | `%player_has_permission%` | `true` | Takes an argument, see [below](#arguments) |
 | `%server_online%` | `5` | |
 | `%server_max_players%` | `20` | |
+| `%server_tps%` | Server ticks per second | |
+| `%server_mspt%` | Mean milliseconds per tick | |
+| `%player_world%` | Viewer world name | |
+| `%player_dimension%` | Viewer dimension identifier | |
+| `%player_x%` | Viewer X coordinate | |
+| `%player_y%` | Viewer Y coordinate | |
+| `%player_z%` | Viewer Z coordinate | |
+| `%player_biome%` | Viewer biome | |
+| `%player_client_edition%` | Viewer client edition | |
+| `%player_food_level%` | Viewer hunger level | |
+| `%player_saturation%` | Viewer food saturation | |
+| `%player_xp_level%` | Viewer experience level | |
+| `%player_xp_points%` | Viewer total experience points | |
+| `%player_xp_progress%` | Viewer experience progress (0 to 1) | |
+| `%player_deaths%` | Viewer deaths | |
+| `%player_mob_kills%` | Viewer mob kills | |
+| `%player_kills%` | Viewer kills | |
+| `%player_playtime%` | Viewer play time in ticks | |
+| `%player_advancement_done:minecraft:story/mine_stone%` | Whether the specified advancement is complete | |
 
 **Player placeholders need a viewer.** With no viewer they are left in the text as written and
 listed in `unresolved`, exactly like an unknown placeholder — so `%player_name%` resolved without a

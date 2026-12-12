@@ -4,9 +4,7 @@
 //! has no better source for. Everything else is meant to arrive as an
 //! expansion.
 //!
-//! Only getters that hand back plain values belong here. A getter that returns
-//! a host resource, such as `get_world` or `get_display_name`, is left out until
-//! the WIT offers a way to release the handle again.
+//! Resource getters are scoped to one resolution.
 
 use pumpkin_plugin_api::{Player, Server};
 
@@ -128,6 +126,191 @@ pub static BUILTINS: &[Builtin] = &[
         description: "Player slots on the server",
         resolve: Some(|context| Some(context.server.get_max_players().to_string())),
         takes_arg: false,
+    },
+    Builtin {
+        id: "server_tps",
+        description: "Server ticks per second",
+        resolve: Some(|context| Some(number(context.server.get_tps(), 2))),
+        takes_arg: false,
+    },
+    Builtin {
+        id: "server_mspt",
+        description: "Mean milliseconds per tick",
+        resolve: Some(|context| Some(number(context.server.get_mspt(), 2))),
+        takes_arg: false,
+    },
+    Builtin {
+        id: "player_world",
+        description: "Viewer world name",
+        resolve: Some(|context| Some(context.viewer?.get_world().get_name())),
+        takes_arg: false,
+    },
+    Builtin {
+        id: "player_dimension",
+        description: "Viewer dimension identifier",
+        resolve: Some(|context| Some(context.viewer?.get_world().get_dimension())),
+        takes_arg: false,
+    },
+    Builtin {
+        id: "player_x",
+        description: "Viewer X coordinate",
+        resolve: Some(|context| Some(number(context.viewer?.get_position().0, 2))),
+        takes_arg: false,
+    },
+    Builtin {
+        id: "player_y",
+        description: "Viewer Y coordinate",
+        resolve: Some(|context| Some(number(context.viewer?.get_position().1, 2))),
+        takes_arg: false,
+    },
+    Builtin {
+        id: "player_z",
+        description: "Viewer Z coordinate",
+        resolve: Some(|context| Some(number(context.viewer?.get_position().2, 2))),
+        takes_arg: false,
+    },
+    Builtin {
+        id: "player_biome",
+        description: "Viewer biome",
+        resolve: Some(|context| {
+            Some({
+                let player = context.viewer?;
+                let (x, y, z) = player.get_position();
+                let biome =
+                    player
+                        .get_world()
+                        .get_biome(pumpkin_plugin_api::host::common::BlockPos {
+                            x: x.floor() as i32,
+                            y: y.floor() as i32,
+                            z: z.floor() as i32,
+                        });
+                let name = format!("{biome:?}");
+                let mut result = String::from("minecraft:");
+                for (i, c) in name.chars().enumerate() {
+                    if i > 0 && c.is_ascii_uppercase() {
+                        result.push('_');
+                    }
+                    result.push(c.to_ascii_lowercase());
+                }
+                result
+            })
+        }),
+        takes_arg: false,
+    },
+    Builtin {
+        id: "player_client_edition",
+        description: "Viewer client edition",
+        resolve: Some(|context| {
+            Some(if context.viewer?.as_java().is_some() {
+                "java".to_owned()
+            } else if context.viewer?.as_bedrock().is_some() {
+                "bedrock".to_owned()
+            } else {
+                return None;
+            })
+        }),
+        takes_arg: false,
+    },
+    Builtin {
+        id: "player_food_level",
+        description: "Viewer hunger level",
+        resolve: Some(|context| Some(context.viewer?.get_food_level().to_string())),
+        takes_arg: false,
+    },
+    Builtin {
+        id: "player_saturation",
+        description: "Viewer food saturation",
+        resolve: Some(|context| Some(number(f64::from(context.viewer?.get_saturation()), 2))),
+        takes_arg: false,
+    },
+    Builtin {
+        id: "player_xp_level",
+        description: "Viewer experience level",
+        resolve: Some(|context| Some(context.viewer?.get_experience_level().to_string())),
+        takes_arg: false,
+    },
+    Builtin {
+        id: "player_xp_points",
+        description: "Viewer total experience points",
+        resolve: Some(|context| Some(context.viewer?.get_experience_points().to_string())),
+        takes_arg: false,
+    },
+    Builtin {
+        id: "player_xp_progress",
+        description: "Viewer experience progress (0 to 1)",
+        resolve: Some(|context| {
+            Some(number(
+                f64::from(context.viewer?.get_experience_progress()),
+                3,
+            ))
+        }),
+        takes_arg: false,
+    },
+    Builtin {
+        id: "player_deaths",
+        description: "Viewer deaths",
+        resolve: Some(|context| {
+            Some(
+                context
+                    .viewer?
+                    .get_custom_statistic(pumpkin_plugin_api::CustomStatistic::Deaths)
+                    .to_string(),
+            )
+        }),
+        takes_arg: false,
+    },
+    Builtin {
+        id: "player_mob_kills",
+        description: "Viewer mob kills",
+        resolve: Some(|context| {
+            Some(
+                context
+                    .viewer?
+                    .get_custom_statistic(pumpkin_plugin_api::CustomStatistic::MobKills)
+                    .to_string(),
+            )
+        }),
+        takes_arg: false,
+    },
+    Builtin {
+        id: "player_kills",
+        description: "Viewer kills",
+        resolve: Some(|context| {
+            Some(
+                context
+                    .viewer?
+                    .get_custom_statistic(pumpkin_plugin_api::CustomStatistic::PlayerKills)
+                    .to_string(),
+            )
+        }),
+        takes_arg: false,
+    },
+    Builtin {
+        id: "player_playtime",
+        description: "Viewer play time in ticks",
+        resolve: Some(|context| {
+            Some(
+                context
+                    .viewer?
+                    .get_custom_statistic(pumpkin_plugin_api::CustomStatistic::PlayTime)
+                    .to_string(),
+            )
+        }),
+        takes_arg: false,
+    },
+    Builtin {
+        id: "player_advancement_done",
+        description: "Whether the specified advancement is complete",
+        resolve: Some(|context| {
+            Some(
+                context
+                    .viewer?
+                    .get_advancement_progress(context.argument?)?
+                    .done
+                    .to_string(),
+            )
+        }),
+        takes_arg: true,
     },
 ];
 
