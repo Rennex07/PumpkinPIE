@@ -1,9 +1,5 @@
 name: release
 
-# The provider is built against the `pumpkin-plugin-api` crate from crates.io,
-# which matches the targeted `0.2.1+26.3-26.51` server release, so a
-# build needs no sibling checkout of Pumpkin and anyone can build this plugin
-# without one.
 on:
   push:
     tags: ["v*"]
@@ -81,7 +77,7 @@ jobs:
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
           files: target/wasm32-wasip3/release/pumpkin_pie_plugin.wasm
-          body: "Adds support for Pumpkin 0.3.0."
+          body: "Updated for Pumpkin 0.3.0."
           fail_on_unmatched_files: true
 
       # The Market listing, updated from the same file that just became the
@@ -102,4 +98,4 @@ jobs:
           wasm-file: target/wasm32-wasip3/release/pumpkin_pie_plugin.wasm
           api-token: ${{ secrets.MARKET_API_TOKEN }}
           track: stable
-          release-notes: "Adds support for Pumpkin 0.3.0."
+          release-notes: "Updated for Pumpkin 0.3.0."
