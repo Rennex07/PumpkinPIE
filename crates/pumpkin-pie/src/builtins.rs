@@ -27,9 +27,24 @@ pub struct Builtin {
     /// One line about what it is, shown by `/pie`.
     pub description: &'static str,
     /// Computes the value, or [`None`] to leave the placeholder alone.
-    pub resolve: fn(&ResolveContext<'_>) -> Option<String>,
+    resolve: Option<fn(&ResolveContext<'_>) -> Option<String>>,
     /// Whether the placeholder takes an argument.
     pub takes_arg: bool,
+}
+
+impl Builtin {
+    pub async fn resolve(&self, context: &ResolveContext<'_>) -> Option<String> {
+        match self.resolve {
+            Some(resolve) => resolve(context),
+            None => Some(
+                context
+                    .viewer?
+                    .has_permission(context.argument?.to_owned())
+                    .await
+                    .to_string(),
+            ),
+        }
+    }
 }
 
 /// Trims a float for display, so `20.00` reads as `20` and `-0.00` as `0`.
@@ -48,73 +63,70 @@ pub static BUILTINS: &[Builtin] = &[
     Builtin {
         id: "player_name",
         description: "The viewer's name",
-        resolve: |context| Some(context.viewer?.get_name()),
+        resolve: Some(|context| Some(context.viewer?.get_name())),
         takes_arg: false,
     },
     Builtin {
         id: "player_uuid",
         description: "The viewer's unique id",
-        resolve: |context| Some(context.viewer?.get_id().to_string()),
+        resolve: Some(|context| Some(context.viewer?.get_id().to_string())),
         takes_arg: false,
     },
     Builtin {
         id: "player_ip",
         description: "The viewer's IP address",
-        resolve: |context| Some(context.viewer?.get_ip()),
+        resolve: Some(|context| Some(context.viewer?.get_ip())),
         takes_arg: false,
     },
     Builtin {
         id: "player_gamemode",
         description: "The viewer's game mode",
-        resolve: |context| {
+        resolve: Some(|context| {
             // The WIT enum has no `Display`, so its `Debug` name is the case.
             Some(format!("{:?}", context.viewer?.get_gamemode()).to_lowercase())
-        },
+        }),
         takes_arg: false,
     },
     Builtin {
         id: "player_team",
         description: "The viewer's scoreboard team",
-        resolve: |context| Some(context.viewer?.get_team()?.to_string()),
+        resolve: Some(|context| Some(context.viewer?.get_team()?.to_string())),
         takes_arg: false,
     },
     Builtin {
         id: "player_ping",
         description: "The viewer's latency in milliseconds",
-        resolve: |context| Some(context.viewer?.get_ping().to_string()),
+        resolve: Some(|context| Some(context.viewer?.get_ping().to_string())),
         takes_arg: false,
     },
     Builtin {
         id: "player_health",
         description: "The viewer's health",
-        resolve: |context| Some(number(context.viewer?.get_health() as f64, 1)),
+        resolve: Some(|context| Some(number(f64::from(context.viewer?.get_health()), 1))),
         takes_arg: false,
     },
     Builtin {
         id: "player_max_health",
         description: "The viewer's maximum health",
-        resolve: |context| Some(number(context.viewer?.get_max_health() as f64, 1)),
+        resolve: Some(|context| Some(number(f64::from(context.viewer?.get_max_health()), 1))),
         takes_arg: false,
     },
     Builtin {
         id: "player_has_permission",
         description: "Whether the viewer holds a permission node",
-        resolve: |context| {
-            let node = context.argument?;
-            Some(context.viewer?.has_permission(node).to_string())
-        },
+        resolve: None,
         takes_arg: true,
     },
     Builtin {
         id: "server_online",
         description: "Players currently online",
-        resolve: |context| Some(context.server.get_player_count().to_string()),
+        resolve: Some(|context| Some(context.server.get_player_count().to_string())),
         takes_arg: false,
     },
     Builtin {
         id: "server_max_players",
         description: "Player slots on the server",
-        resolve: |context| Some(context.server.get_max_players().to_string()),
+        resolve: Some(|context| Some(context.server.get_max_players().to_string())),
         takes_arg: false,
     },
 ];

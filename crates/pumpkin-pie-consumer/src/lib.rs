@@ -59,7 +59,7 @@ impl Plugin for PieConsumer {
         }
     }
 
-    fn on_load(&self, context: Context) -> Result<()> {
+    async fn on_load(&self, context: Context) -> Result<()> {
         if let Err(error) = context.register_permission(&Permission {
             node: USE_PERMISSION.to_string(),
             description: "Allows using /piecheck.".to_string(),
@@ -68,12 +68,14 @@ impl Plugin for PieConsumer {
         }) {
             error!("could not register {USE_PERMISSION}, /piecheck will be unusable: {error}");
         }
-        context.register_command(command(), USE_PERMISSION);
+        context
+            .register_command(command(), USE_PERMISSION.to_owned())
+            .await;
         info!("PieConsumer {} ready", env!("CARGO_PKG_VERSION"));
         Ok(())
     }
 
-    fn on_unload(&self, _context: Context) -> Result<()> {
+    async fn on_unload(&self, _context: Context) -> Result<()> {
         // Nothing was registered with the provider, so there is nothing to
         // release, and messaging a provider that has already unloaded traps the
         // guest. See the same note in `pumpkin-pie-testexp`.
@@ -94,7 +96,7 @@ fn command() -> Command {
 struct CheckCommand;
 
 impl CommandHandler for CheckCommand {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
         _server: Server,
@@ -114,7 +116,7 @@ impl CommandHandler for CheckCommand {
         // A mix of a built in, a registered expansion, and a placeholder nobody
         // provides.
         let mixed = "%server_max_players% %testexp_greeting% %nope_nope%";
-        match pie.set_placeholders(Some(&viewer), mixed) {
+        match pie.set_placeholders(Some(&viewer), mixed).await {
             Ok(line) => {
                 info!(
                     "{LOG_PREFIX} set_placeholders sent={mixed:?} text={:?} unresolved={:?}",
@@ -130,7 +132,7 @@ impl CommandHandler for CheckCommand {
 
         // The same call with no viewer, which is the shape a plugin uses for
         // server-wide text.
-        match pie.set_placeholders(None, "%server_online% online") {
+        match pie.set_placeholders(None, "%server_online% online").await {
             Ok(line) => {
                 info!(
                     "{LOG_PREFIX} set_placeholders_no_viewer text={:?}",
@@ -151,7 +153,7 @@ impl CommandHandler for CheckCommand {
             (viewer.as_str(), "%testexp_count%"),
             (viewer.as_str(), "%testexpcached_value%"),
         ];
-        match pie.set_placeholders_batch(&lines) {
+        match pie.set_placeholders_batch(&lines).await {
             Ok(results) => {
                 if results.len() != lines.len() {
                     failures += 1;
@@ -175,7 +177,7 @@ impl CommandHandler for CheckCommand {
         // One value three ways: a built in, a registered expansion, and
         // something nobody claims, which has to be `None` rather than an error.
         for id in ["server_max_players", "testexp_greeting", "nope_nope"] {
-            match pie.get_placeholder_value(Some(&viewer), id) {
+            match pie.get_placeholder_value(Some(&viewer), id).await {
                 Ok(value) => {
                     info!("{LOG_PREFIX} get_placeholder_value id={id} value={value:?}");
                     report(&sender, id, value.as_deref().unwrap_or("<none>"));
@@ -188,7 +190,7 @@ impl CommandHandler for CheckCommand {
         }
 
         // The full list, which is how a plugin discovers what it can use.
-        match pie.get_registered_placeholders() {
+        match pie.get_registered_placeholders().await {
             Ok(entries) => {
                 let mut namespaces: Vec<&str> = entries
                     .iter()
@@ -214,7 +216,7 @@ impl CommandHandler for CheckCommand {
 
         // A plugin that registered nothing must not be able to unregister
         // somebody else's namespaces.
-        match pie.unregister_expansion() {
+        match pie.unregister_expansion().await {
             Ok(namespaces) => {
                 info!("{LOG_PREFIX} unregister returned {namespaces:?}, expected empty");
                 if !namespaces.is_empty() {

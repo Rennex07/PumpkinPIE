@@ -82,16 +82,19 @@ pub struct TestExp;
 
 impl TestExp {
     /// Claims both namespaces, refusing to start if either is refused.
-    fn register(&self) -> std::result::Result<(), PieError> {
+    async fn register(&self) -> std::result::Result<(), PieError> {
         let pie = PieClient::new();
 
-        let uncached =
-            pie.register_expansion("testexp", &["greeting", "count", "cached"], Cache::Never)?;
-        let cached = pie.register_expansion(
-            "testexpcached",
-            &["value"],
-            Cache::Ttl { ms: CACHED_TTL_MS },
-        )?;
+        let uncached = pie
+            .register_expansion("testexp", &["greeting", "count", "cached"], Cache::Never)
+            .await?;
+        let cached = pie
+            .register_expansion(
+                "testexpcached",
+                &["value"],
+                Cache::Ttl { ms: CACHED_TTL_MS },
+            )
+            .await?;
 
         info!("{PROVIDER} accepted testexp: {uncached:?}");
         info!("{PROVIDER} accepted testexpcached: {cached:?}");
@@ -117,13 +120,13 @@ impl Plugin for TestExp {
         }
     }
 
-    fn on_load(&self, _context: Context) -> Result<()> {
-        self.register().map_err(|error| error.to_string())?;
+    async fn on_load(&self, _context: Context) -> Result<()> {
+        self.register().await.map_err(|error| error.to_string())?;
         info!("TestExp {} ready", env!("CARGO_PKG_VERSION"));
         Ok(())
     }
 
-    fn on_unload(&self, _context: Context) -> Result<()> {
+    async fn on_unload(&self, _context: Context) -> Result<()> {
         // Deliberately does not unregister. Plugins unload in load order, so
         // PumpkinPIE's store is already gone by the time this runs, and
         // messaging it traps the guest: the log showed
@@ -138,7 +141,7 @@ impl Plugin for TestExp {
         Ok(())
     }
 
-    fn handle_ipc_message(
+    async fn handle_ipc_message(
         &self,
         _sender: PluginId,
         message: IpcMessage,
