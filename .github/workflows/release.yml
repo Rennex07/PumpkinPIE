@@ -1,9 +1,5 @@
 name: release
 
-# The provider is built against the `pumpkin-plugin-api` crate from crates.io,
-# which matches the targeted `0.2.1+26.3-26.51` server release, so a
-# build needs no sibling checkout of Pumpkin and anyone can build this plugin
-# without one.
 on:
   push:
     tags: ["v*"]
@@ -16,22 +12,12 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: pie-release
+  cancel-in-progress: false
+
 env:
-  # The plugin WIT that the component is built against.
-  #
-  # The version string cannot be used to check this: Pumpkin kept the
-  # `0.2.0+26.3-26.51` version string across a WIT change, so a server and a
-  # component can both report the same version and still disagree. A mismatch
-  # shows as a bare "type-checking export func 'handle-event'".
-  #
-  # The tree hash of crates/pumpkin-plugin-wit/v0.1 in the matching Pumpkin
-  # release. This is the only thing that actually decides whether a component
-  # loads.
-  #
-  # Bump the `pumpkin-plugin-api` requirement in the manifests and WIT_TREE
-  # together. `tools/check-wit.ps1` reads the version from the requirement, so
-  # there is only one place to bump the version.
-  WIT_TREE: 5aeec84177a489e920a22532e5aff2b5f9279c1b
+  WIT_TREE: 41421d83fdd0ca4de91eac0672f0cb1e9eb460be
 
 jobs:
   build:
@@ -39,33 +25,31 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # The compatibility check, made explicit. The crate is resolved from
-      # crates.io, so this is what the build actually resolves.
-      - name: Verify the plugin WIT matches the pinned tree
-        id: wit
-        shell: pwsh
-        run: tools/check-wit.ps1
-
-      - name: Install the wasm32-wasip2 target
-        run: rustup target add wasm32-wasip2
+      - name: Install Rust and the wasm32-wasip3 target
+        run: rustup show
 
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: PumpkinPIE -> target
 
+      - run: cargo fetch --locked
+      - name: Verify the plugin WIT matches the pinned tree
+        shell: pwsh
+        run: tools/check-wit.ps1
+
       - name: Test
-        run: cargo test
+        run: cargo test --locked
 
       - name: Build the provider and the test expansion
-        run: cargo build --release --target wasm32-wasip2
+        run: cargo build --locked --offline --release --target wasm32-wasip3
 
       - name: Upload the two test plugins
         uses: actions/upload-artifact@v4
         with:
           name: pumpkin-pie-test-plugins
           path: |
-            target/wasm32-wasip2/release/pumpkin_pie_testexp.wasm
-            target/wasm32-wasip2/release/pumpkin_pie_consumer.wasm
+            target/wasm32-wasip3/release/pumpkin_pie_testexp.wasm
+            target/wasm32-wasip3/release/pumpkin_pie_consumer.wasm
 
       # The Market wants the version without a leading `v`, and the tag and the
       # release both carry one, so it is stripped once here rather than in every
@@ -81,6 +65,8 @@ jobs:
           $version = "${{ inputs.tag }}"
           if (-not $version) { $version = $env:GITHUB_REF_NAME }
           $version = $version -replace '^v', ''
+          $package = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages | Where-Object name -eq 'pumpkin-pie-plugin'
+          if ($version -ne $package.version) { throw "Release tag must match the plugin package version" }
           "value=$version" >> $env:GITHUB_OUTPUT
 
       # The component is attached bare rather than zipped. It is the only file
@@ -90,23 +76,8 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
-          files: target/wasm32-wasip2/release/pumpkin_pie_plugin.wasm
-          body: |
-            Download `pumpkin_pie_plugin.wasm` and drop it into your server's
-            `plugins` directory.
-
-            Built against `pumpkin-plugin-api` `${{ steps.wit.outputs.api }}` from
-            crates.io, plugin WIT `${{ steps.wit.outputs.wit }}`, targeting Pumpkin
-            commit `224f9f8144ca53a8d0800acb87607d714196e2a6`. This build has not
-            been verified on a live server.
-
-            **Compatibility is not by version number.** Pumpkin kept the
-            `0.2.0+26.3-26.51` version string while changing its plugin WIT, so
-            a server and this component can both claim the same version and
-            still disagree. A mismatch shows as
-            `type-checking export func 'handle-event'` and nothing else. If you
-            see that, you are on a server built from a different Pumpkin commit
-            than the one above.
+          files: target/wasm32-wasip3/release/pumpkin_pie_plugin.wasm
+          body: "Updated for Pumpkin 0.3.0."
           fail_on_unmatched_files: true
 
       # The Market listing, updated from the same file that just became the
@@ -124,11 +95,7 @@ jobs:
         with:
           plugin-id: TV3Ord4H
           version: ${{ steps.version.outputs.value }}
-          wasm-file: target/wasm32-wasip2/release/pumpkin_pie_plugin.wasm
+          wasm-file: target/wasm32-wasip3/release/pumpkin_pie_plugin.wasm
           api-token: ${{ secrets.MARKET_API_TOKEN }}
           track: stable
-          release-notes: |
-            Bug fixes and stability improvements.
-
-            Built against `pumpkin-plugin-api` `${{ steps.wit.outputs.api }}`, plugin
-            WIT `${{ steps.wit.outputs.wit }}`.
+          release-notes: "Updated for Pumpkin 0.3.0."

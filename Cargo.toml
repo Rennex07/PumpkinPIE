@@ -6,9 +6,9 @@ members = ["crates/*"]
 # The plugin reports this through `CARGO_PKG_VERSION`, so it has to track the
 # release tag. Leaving it at 0.1.0 while releases were tagged 0.2.x meant the
 # provider logged itself as 0.1.0 and the marketplace would have listed 0.1.0.
-version = "0.2.5"
+version = "2.0.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.100"
 license = "GPL-3.0-only"
 repository = "https://github.com/Rennex07/PumpkinPIE"
 authors = ["Rennex"]
@@ -16,8 +16,7 @@ authors = ["Rennex"]
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# Resolved from crates.io, pumpkin-plugin-api 0.2.1+26.3-26.51 published 2026-10-25
-pumpkin-plugin-api = "=0.2.1+26.3-26.51"
+pumpkin-plugin-api = { git = "https://github.com/Pumpkin-MC/Pumpkin", rev = "6f6321a824462476d958f854b29c11bf005e6993" }
 tracing = "0.1"
 
 # A plugin is a component, not a native library, so the size of the artifact is

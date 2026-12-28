@@ -18,9 +18,11 @@
 //! ```no_run
 //! use pumpkin_pie::PieClient;
 //!
+//! # async fn render() {
 //! let pie = PieClient::new();
-//! let line = pie.set_placeholders(Some("Steve"), "%player_ping%ms %ranks_prefix%").unwrap();
+//! let line = pie.set_placeholders(Some("Steve"), "%player_ping%ms %ranks_prefix%").await.unwrap();
 //! println!("{}", line.text);
+//! # }
 //! ```
 //!
 //! Provide them, which is the `PlaceholderExpansion` equivalent:
@@ -28,8 +30,8 @@
 //! ```no_run
 //! use pumpkin_pie::{Cache, IpcMessage, PieClient, PieError, answer};
 //!
-//! # fn on_load() -> Result<(), PieError> {
-//! PieClient::new().register_expansion("ranks", &["prefix", "suffix"], Cache::Ttl { ms: 5_000 })?;
+//! # async fn on_load() -> Result<(), PieError> {
+//! PieClient::new().register_expansion("ranks", &["prefix", "suffix"], Cache::Ttl { ms: 5_000 }).await?;
 //! # Ok(())
 //! # }
 //!

@@ -34,7 +34,7 @@ const USAGE: &str = "Usage: /pie parse <text> to resolve placeholders, \
 const MAX_SUGGESTIONS: usize = 20;
 
 /// Registers `/pie` and the permission it needs.
-pub fn register(context: Context) {
+pub async fn register(context: Context) {
     if let Err(error) = context.register_permission(&Permission {
         node: USE_PERMISSION.to_string(),
         description: "Allows using /pie.".to_string(),
@@ -46,7 +46,9 @@ pub fn register(context: Context) {
         warn!("could not register {USE_PERMISSION}, /pie will be unusable: {error}");
     }
 
-    context.register_command(root(), USE_PERMISSION);
+    context
+        .register_command(root(), USE_PERMISSION.to_owned())
+        .await;
 }
 
 fn root() -> Command {
@@ -72,7 +74,7 @@ fn root() -> Command {
 struct PieCommand;
 
 impl CommandHandler for PieCommand {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
         _server: Server,
@@ -87,7 +89,7 @@ impl CommandHandler for PieCommand {
         }
 
         let viewer = sender.as_player().map(|player| player.get_name());
-        let line = match plugin::try_resolve_line(viewer.as_deref(), &requested) {
+        let line = match plugin::try_resolve_line(viewer.as_deref(), &requested).await {
             Ok(line) => line,
             Err(error) => {
                 sender.send_error(
@@ -123,7 +125,7 @@ fn help(sender: &CommandSender) -> std::result::Result<i32, CommandError> {
 struct PieSuggestions;
 
 impl CommandSuggestionHandler for PieSuggestions {
-    fn suggest(
+    async fn suggest(
         &self,
         _sender: CommandSender,
         _server: Server,

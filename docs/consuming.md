@@ -34,32 +34,22 @@ crate-type = ["cdylib"]
 
 [dependencies]
 pumpkin-pie = { git = "https://github.com/Rennex07/PumpkinPIE" }
-# Not transitive: `impl Plugin`, `Context` and `register_command` come from here,
-# so a plugin cannot use them without declaring it. Match your Pumpkin release.
-#
-# This resolves from crates.io, so there is no Pumpkin checkout to clone and no
-# `[patch.crates-io]` to write. The published `0.2.1+26.3-26.51` crate carries
-# the same plugin WIT as the matching Pumpkin release.
-pumpkin-plugin-api = "=0.2.1+26.3-26.51"
+# Use the SDK from the Pumpkin 0.3.0 release commit.
+pumpkin-plugin-api = { git = "https://github.com/Pumpkin-MC/Pumpkin", rev = "6f6321a824462476d958f854b29c11bf005e6993" }
 tracing = "0.1"
 ```
 
 Then build it, and drop the artifact in your server's `plugins/`:
 
 ```bash
-rustup target add wasm32-wasip2
-cargo build --release --target wasm32-wasip2
-# -> target/wasm32-wasip2/release/<your-crate-name>.wasm
+rustup target add wasm32-wasip3
+cargo build --release --target wasm32-wasip3
+# -> target/wasm32-wasip3/release/<your-crate-name>.wasm
 ```
 
 Two things about that.
 
-**Pin the version exactly.** `pumpkin-plugin-api = "=0.2.1+26.3-26.51"` is not a preference: a
-caret requirement would let a later `0.2.x` satisfy the dependency, and Pumpkin has kept one version
-string across a WIT change before. A component built against the wrong WIT still compiles, and the
-server then refuses to load it with a bare `type-checking export func 'handle-event'`. The exact
-requirement excludes later `0.2.x` releases. Cargo ignores build metadata when matching versions;
-retain the lockfile and verify the WIT against the target server as well.
+The SDK pin matches the WIT shipped by Pumpkin 0.3.0.
 
 **Do not also depend on `pumpkin-pie-plugin`.** Every Pumpkin plugin exports a symbol called
 `init-plugin`, so linking both crates fails to compile with `duplicate symbol: init-plugin`. The
@@ -76,10 +66,11 @@ use pumpkin_pie::PieClient;
 use pumpkin_plugin_api::{Context, Plugin, PluginMetadata, Result};
 use tracing::info;
 
-fn on_load(&self, _context: Context) -> Result<()> {
+async fn on_load(&self, _context: Context) -> Result<()> {
     let pie = PieClient::new();
     let line = pie
         .set_placeholders(Some("Steve"), "%player_ping%ms %ranks_prefix%")
+        .await
         .map_err(|e| e.to_string())?;              // <-- not a bare `?`
     info!("{}   unresolved: {:?}", line.text, line.unresolved);
     Ok(())
@@ -91,14 +82,14 @@ The same calls from a free function, where `?` works normally:
 ```rust
 use pumpkin_pie::{PieClient, PieError};
 
-fn render() -> Result<(), PieError> {
+async fn render() -> Result<(), PieError> {
     let pie = PieClient::new();
 
-    let line = pie.set_placeholders(Some("Steve"), "%player_ping%ms %ranks_prefix%")?;
+    let line = pie.set_placeholders(Some("Steve"), "%player_ping%ms %ranks_prefix%").await?;
     println!("{}   unresolved: {:?}", line.text, line.unresolved);
 
-    let online = pie.get_placeholder_value(None, "server_online")?;   // Option<String>
-    let all = pie.get_registered_placeholders()?;
+    let online = pie.get_placeholder_value(None, "server_online").await?;   // Option<String>
+    let all = pie.get_registered_placeholders().await?;
     Ok(())
 }
 ```
@@ -131,7 +122,7 @@ This is what batching exists for. One message per refresh instead of one per pla
 ```rust
 // (viewer, text) - the same order as set_placeholders' two arguments.
 let lines = [("Steve", "%player_ping%ms"), ("Alex", "%player_ping%ms")];
-let results = pie.set_placeholders_batch(&lines)?;
+let results = pie.set_placeholders_batch(&lines).await?;
 ```
 
 Results come back in the order you sent them, so `results[i]` is line `i`. The provider refuses the
@@ -174,9 +165,9 @@ which happened. To tell them apart, ask directly:
 
 ```rust
 // Known, but your line had no viewer:
-pie.get_placeholder_value(Some("Steve"), "player_ping")?;   // Some("42")
+pie.get_placeholder_value(Some("Steve"), "player_ping").await?;   // Some("42")
 // Genuinely not registered:
-pie.get_placeholder_value(Some("Steve"), "nope_nope")?;      // None
+pie.get_placeholder_value(Some("Steve"), "nope_nope").await?;      // None
 ```
 
 So: an id in `unresolved` that `get_placeholder_value` *does* return means you lost the viewer. An

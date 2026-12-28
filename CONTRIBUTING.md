@@ -4,8 +4,8 @@
 
 ```bash
 cargo test
-cargo clippy --target wasm32-wasip2 --all-targets
-cargo build --release --target wasm32-wasip2
+cargo clippy --all-targets -- -D warnings
+cargo build --locked --offline --release --target wasm32-wasip3
 ```
 
 The tests cover the parts that are easy to break quietly: the token scanner, the JSON boundary, and
@@ -15,11 +15,7 @@ loop. What they cannot check is what a real client sees, which is the one comman
 
 Two things worth knowing before you build:
 
-- **`pumpkin-plugin-api` resolves from crates.io.** The root `Cargo.toml` pins it to
-  `=0.2.1+26.3-26.51`, whose plugin WIT matches the targeted public Pumpkin release. The exact
-  requirement excludes later `0.2.x` releases, but Cargo ignores semver build metadata when matching
-  requirements. Use the lockfile and `tools/check-wit.ps1` to verify the resolved WIT; a mismatch
-  breaks the component at load time rather than at build time.
+- The manifest pins the v0.2 SDK to the Pumpkin 0.3.0 release commit. After fetching the locked dependencies, use `tools/check-wit.ps1` to verify the SDK WIT tree.
 - **Building the whole workspace builds both plugins**, and they cannot be linked together, which is
   the point of the crate split rather than a problem with it.
 
@@ -50,7 +46,7 @@ direction a real scoreboard or tab list plugin uses.
 ### Documentation
 
 The prose lives in `README.md` and `docs/`. The code examples there are **verified by hand** — copied
-into a scratch crate and built against `wasm32-wasip2` — not by a test.
+into a scratch crate and built against `wasm32-wasip2` before the WASIp3 migration — not by a test.
 
 There was a `tests/docs_example.rs` that claimed to do this automatically. It could not: a test is
 an `rlib`, the example is a `cdylib` exporting `init-plugin`, and a test cannot export that symbol

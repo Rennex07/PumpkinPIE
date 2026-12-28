@@ -163,14 +163,16 @@ pub fn server() -> &'static Server {
 }
 
 /// Resolves one line, returning the text and what stayed unresolved.
-pub fn resolve_line(viewer_name: Option<&str>, text: &str) -> ResolvedLine {
-    try_resolve_line(viewer_name, text).unwrap_or_else(|_| ResolvedLine {
-        text: text.to_string(),
-        unresolved: Vec::new(),
-    })
+pub async fn resolve_line(viewer_name: Option<&str>, text: &str) -> ResolvedLine {
+    try_resolve_line(viewer_name, text)
+        .await
+        .unwrap_or_else(|_| ResolvedLine {
+            text: text.to_string(),
+            unresolved: Vec::new(),
+        })
 }
 
-pub(crate) fn try_resolve_line(
+pub(crate) async fn try_resolve_line(
     viewer_name: Option<&str>,
     text: &str,
 ) -> Result<ResolvedLine, ProtocolError> {
@@ -179,8 +181,22 @@ pub(crate) fn try_resolve_line(
     let viewer_key = viewer_name.unwrap_or_default().to_string();
     let budget = Cell::new(MAX_CALLBACKS_PER_LINE);
 
+    let mut values = std::collections::HashMap::new();
+    for token in pumpkin_pie::tokens::find(text) {
+        let value = resolve_one(
+            viewer.as_ref(),
+            &viewer_key,
+            &token.id,
+            token.argument.as_deref(),
+            &budget,
+        )
+        .await;
+        values.insert((token.id, token.argument), value);
+    }
     let result = pumpkin_pie::tokens::try_substitute(text, MAX_MESSAGE_BYTES, |id, argument| {
-        resolve_one(viewer.as_ref(), &viewer_key, id, argument, &budget)
+        values
+            .remove(&(id.to_owned(), argument.map(str::to_owned)))
+            .flatten()
     })
     .map_err(|_| ProtocolError::TooLarge)?;
     Ok(ResolvedLine {
@@ -190,7 +206,7 @@ pub(crate) fn try_resolve_line(
 }
 
 /// Resolves a single placeholder, or `None` to leave it alone.
-fn resolve_one(
+async fn resolve_one(
     viewer: Option<&Player>,
     viewer_key: &str,
     id: &str,
@@ -205,7 +221,7 @@ fn resolve_one(
             viewer,
             argument,
         };
-        return (builtin.resolve)(&context);
+        return builtin.resolve(&context).await;
     }
 
     let expansion = lock(&state().registry).owner_of(id)?.clone();
@@ -226,7 +242,7 @@ fn resolve_one(
         viewer.map(|player| player.get_name()),
         argument,
     )?;
-    let value = ask_expansion(&expansion.source, &request);
+    let value = ask_expansion(&expansion.source, &request).await;
     store(&expansion, key, value.clone());
     value
 }
@@ -326,7 +342,7 @@ pub fn expansion_summary() -> Vec<String> {
 }
 
 /// Handles one decoded request.
-fn handle(sender: &str, request: Request) -> Response {
+async fn handle(sender: &str, request: Request) -> Response {
     match request {
         Request::Ping => Response::success(Success::Ping {
             protocol: pumpkin_pie::PROTOCOL_VERSION,
@@ -371,7 +387,7 @@ fn handle(sender: &str, request: Request) -> Response {
             if let Err(error) = check_text(&text) {
                 return Response::from_error(error);
             }
-            match try_resolve_line(viewer.as_deref(), &text) {
+            match try_resolve_line(viewer.as_deref(), &text).await {
                 Ok(line) => Response::success(Success::Resolved(line)),
                 Err(error) => Response::from_error(error),
             }
@@ -382,9 +398,10 @@ fn handle(sender: &str, request: Request) -> Response {
             }
             resolve_batch(
                 &requests,
-                |line| try_resolve_line(line.viewer.as_deref(), &line.text),
+                async |line| try_resolve_line(line.viewer.as_deref(), &line.text).await,
                 MAX_MESSAGE_BYTES,
             )
+            .await
         }
         Request::GetPlaceholderValue {
             id,
@@ -408,7 +425,9 @@ fn handle(sender: &str, request: Request) -> Response {
                 &id,
                 argument.as_deref(),
                 &budget,
-            ) {
+            )
+            .await
+            {
                 Some(value) => Response::success(Success::Value {
                     known: true,
                     value: Some(value),
@@ -438,9 +457,9 @@ fn check_text(text: &str) -> Result<(), ProtocolError> {
     Ok(())
 }
 
-fn resolve_batch(
+async fn resolve_batch(
     requests: &[pumpkin_pie::protocol::Line],
-    mut resolve: impl FnMut(&pumpkin_pie::protocol::Line) -> Result<ResolvedLine, ProtocolError>,
+    mut resolve: impl AsyncFnMut(&pumpkin_pie::protocol::Line) -> Result<ResolvedLine, ProtocolError>,
     limit: usize,
 ) -> Response {
     for line in requests {
@@ -453,7 +472,7 @@ fn resolve_batch(
     let mut remaining = limit.saturating_sub(64);
     let mut results = Vec::new();
     for line in requests {
-        let result = match resolve(line) {
+        let result = match resolve(line).await {
             Ok(result) => result,
             Err(error) => return Response::from_error(error),
         };
@@ -483,9 +502,9 @@ fn forget(sender: &str) {
 }
 
 /// Asks the plugin that owns an expansion for one of its placeholders.
-fn ask_expansion(source: &str, request: &Request) -> Option<String> {
+async fn ask_expansion(source: &str, request: &Request) -> Option<String> {
     let bytes = encode(request).ok()?;
-    let reply = match pumpkin_plugin_api::ipc::send_ipc_message(source, &bytes) {
+    let reply = match pumpkin_plugin_api::ipc::send_ipc_message(source.to_owned(), bytes).await {
         Ok(Ok(reply)) => reply,
         Ok(Err(message)) => {
             warn!("{source} refused an on_request: {message}");
@@ -531,9 +550,9 @@ impl Plugin for PumpkinPie {
         }
     }
 
-    fn on_load(&self, context: Context) -> Result<()> {
+    async fn on_load(&self, context: Context) -> Result<()> {
         let _ = state().server.set(context.get_server());
-        crate::command::register(context);
+        crate::command::register(context).await;
         info!(
             "PumpkinPIE {VERSION} ready with {} built in placeholders",
             builtins::count()
@@ -541,12 +560,12 @@ impl Plugin for PumpkinPie {
         Ok(())
     }
 
-    fn on_unload(&self, _context: Context) -> Result<()> {
+    async fn on_unload(&self, _context: Context) -> Result<()> {
         info!("PumpkinPIE unloaded");
         Ok(())
     }
 
-    fn handle_ipc_message(
+    async fn handle_ipc_message(
         &self,
         sender: PluginId,
         message: IpcMessage,
@@ -557,7 +576,7 @@ impl Plugin for PumpkinPie {
                 return Ok(encode(&Response::from_error(error)).unwrap_or_default());
             }
         };
-        let response = handle(&sender, request);
+        let response = handle(&sender, request).await;
         Ok(encode_response(&response))
     }
 }
@@ -568,6 +587,14 @@ register_plugin!(PumpkinPie);
 mod tests {
     use super::*;
     use pumpkin_pie::protocol::{Cache, Line, decode_response};
+
+    fn run_ready<T>(future: impl std::future::Future<Output = T>) -> T {
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        match std::pin::pin!(future).poll(&mut context) {
+            std::task::Poll::Ready(value) => value,
+            std::task::Poll::Pending => panic!("test resolver suspended"),
+        }
+    }
 
     #[test]
     fn cache_distinguishes_arguments_and_negative_values() {
@@ -722,14 +749,14 @@ mod tests {
             },
         ];
         let mut calls = 0;
-        let response = resolve_batch(
+        let response = run_ready(resolve_batch(
             &lines,
-            |_| {
+            async |_| {
                 calls += 1;
                 unreachable!()
             },
             MAX_MESSAGE_BYTES,
-        );
+        ));
         assert!(!response.ok);
         assert_eq!(calls, 0);
         assert!(!decode_response(&encode_response(&response)).unwrap().ok);
@@ -744,16 +771,16 @@ mod tests {
                 text: "x".into(),
             })
             .collect();
-        let response = resolve_batch(
+        let response = run_ready(resolve_batch(
             &lines,
-            |line| {
+            async |line| {
                 Ok(ResolvedLine {
                     text: line.viewer.clone().unwrap(),
                     unresolved: vec![],
                 })
             },
             MAX_MESSAGE_BYTES,
-        );
+        ));
         let Success::ResolvedBatch { results } = response.into_success().unwrap() else {
             panic!("expected batch");
         };
@@ -775,16 +802,16 @@ mod tests {
             };
             3
         ];
-        let response = resolve_batch(
+        let response = run_ready(resolve_batch(
             &lines,
-            |_| {
+            async |_| {
                 Ok(ResolvedLine {
                     text: "\"".repeat(20),
                     unresolved: vec![],
                 })
             },
             150,
-        );
+        ));
         assert!(!response.ok);
         assert!(!decode_response(&encode_response(&response)).unwrap().ok);
         let oversized = Response::success(Success::Value {

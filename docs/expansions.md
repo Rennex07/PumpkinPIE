@@ -69,20 +69,20 @@ impl Plugin for Ranks {
         }
     }
 
-    fn on_load(&self, _context: Context) -> Result<()> {
+    async fn on_load(&self, _context: Context) -> Result<()> {
         // `on_load` returns `Result<(), String>` and there is no
         // `From<PieError> for String`, so the `?` needs the conversion spelled
         // out. This is the one line most likely to fail on your first build.
-        self.register().map_err(|error| error.to_string())?;
+        self.register().await.map_err(|error| error.to_string())?;
         Ok(())
     }
 
-    fn on_unload(&self, _context: Context) -> Result<()> {
+    async fn on_unload(&self, _context: Context) -> Result<()> {
         // Deliberately does NOT call `unregister_expansion`. See "Cleanup" below.
         Ok(())
     }
 
-    fn handle_ipc_message(
+    async fn handle_ipc_message(
         &self,
         _from: PluginId,
         message: IpcMessage,
@@ -100,12 +100,12 @@ impl Plugin for Ranks {
 impl Ranks {
     // `Cache::Ttl` lets the provider reuse your values instead of asking every
     // time. The provider clamps it, so a long TTL cannot serve stale ranks.
-    fn register(&self) -> Result<(), PieError> {
+    async fn register(&self) -> Result<(), PieError> {
         let pie = PieClient::new();
         // Read the `Registered` it hands back rather than assuming you got what
         // you asked for: the TTL you request is clamped to 60s, and the provider
         // reports what it actually applied.
-        let applied = pie.register_expansion("ranks", &["prefix", "suffix"], Cache::Ttl { ms: 5_000 })?;
+        let applied = pie.register_expansion("ranks", &["prefix", "suffix"], Cache::Ttl { ms: 5_000 }).await?;
         info!("ranks registered: {:?}", applied.cache);
         Ok(())
     }
@@ -124,7 +124,7 @@ register_plugin!(Ranks);
 The two `#[cfg(target_arch = "wasm32")]` gates are what let a `cdylib` crate also carry a
 `#[cfg(test)]` module. `register_plugin!` defines the `init-plugin` export, which a host build has
 no use for and which conflicts when the crate is linked into a test binary. Keep the gate and both
-`cargo build --target wasm32-wasip2` and `cargo test` work. Drop it and the wasm build still
+`cargo build --target wasm32-wasip3` and `cargo test` work. Drop it and the wasm build still
 succeeds â€” but `cargo test` stops linking.
 
 `crates/pumpkin-pie-testexp` is a working expansion you can copy from.
@@ -147,7 +147,7 @@ You need somewhere to keep a balance table, and the obvious spot does not work â
 forbidden, but because of what the trait hands you:
 
 ```rust
-fn handle_ipc_message(&self, ...) -> ...   // &self, not &mut self
+async fn handle_ipc_message(&self, ...) -> ...   // &self, not &mut self
 fn new() -> Self                           // takes no arguments
 ```
 
@@ -374,7 +374,7 @@ namespaces and cached values together, and it drops a source's entries on a norm
 So leave `on_unload` empty:
 
 ```rust
-fn on_unload(&self, _context: Context) -> Result<()> {
+async fn on_unload(&self, _context: Context) -> Result<()> {
     Ok(())
 }
 ```

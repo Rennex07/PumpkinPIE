@@ -5,9 +5,9 @@
 //! ```no_run
 //! use pumpkin_pie::{PieClient, PieError};
 //!
-//! # fn render() -> Result<(), PieError> {
+//! # async fn render() -> Result<(), PieError> {
 //! let pie = PieClient::new();
-//! let line = pie.set_placeholders(Some("Steve"), "%player_ping%ms")?;
+//! let line = pie.set_placeholders(Some("Steve"), "%player_ping%ms").await?;
 //! # let _ = line.text;
 //! # Ok(())
 //! # }
@@ -18,8 +18,8 @@
 //! ```no_run
 //! use pumpkin_pie::{Cache, IpcMessage, PieClient, PieError, answer};
 //!
-//! # fn on_load() -> Result<(), PieError> {
-//! PieClient::new().register_expansion("ranks", &["prefix"], Cache::Ttl { ms: 5_000 })?;
+//! # async fn on_load() -> Result<(), PieError> {
+//! PieClient::new().register_expansion("ranks", &["prefix"], Cache::Ttl { ms: 5_000 }).await?;
 //! # Ok(())
 //! # }
 //!
@@ -119,22 +119,23 @@ impl PieClient {
         &self.provider
     }
 
-    fn send(&self, request: &Request) -> Result<Success, PieError> {
+    async fn send(&self, request: &Request) -> Result<Success, PieError> {
         let bytes = encode(request).map_err(PieError::Unencodable)?;
-        let reply = match pumpkin_plugin_api::ipc::send_ipc_message(&self.provider, &bytes) {
-            Ok(Ok(reply)) => reply,
-            Ok(Err(message)) => {
-                return Err(PieError::Refused {
-                    provider: self.provider.clone(),
-                    message,
-                });
-            }
-            Err(()) => {
-                return Err(PieError::Unreachable {
-                    provider: self.provider.clone(),
-                });
-            }
-        };
+        let reply =
+            match pumpkin_plugin_api::ipc::send_ipc_message(self.provider.clone(), bytes).await {
+                Ok(Ok(reply)) => reply,
+                Ok(Err(message)) => {
+                    return Err(PieError::Refused {
+                        provider: self.provider.clone(),
+                        message,
+                    });
+                }
+                Err(()) => {
+                    return Err(PieError::Unreachable {
+                        provider: self.provider.clone(),
+                    });
+                }
+            };
         let response: Response = decode_response(&reply).map_err(|error| PieError::Malformed {
             provider: self.provider.clone(),
             message: error.to_string(),
@@ -157,18 +158,20 @@ impl PieClient {
     ///
     /// # Errors
     /// Returns [`PieError`] if the provider cannot be reached or refuses.
-    pub fn set_placeholders(
+    pub async fn set_placeholders(
         &self,
         viewer: Option<&str>,
         text: &str,
     ) -> Result<ResolvedLine, PieError> {
-        let success = self.send(&Request::SetPlaceholders {
-            text: check_length(text, MAX_TEXT_LENGTH)?,
-            viewer: viewer
-                .map(|name| check_length(name, MAX_ID_LENGTH))
-                .transpose()?,
-            argument: None,
-        })?;
+        let success = self
+            .send(&Request::SetPlaceholders {
+                text: check_length(text, MAX_TEXT_LENGTH)?,
+                viewer: viewer
+                    .map(|name| check_length(name, MAX_ID_LENGTH))
+                    .transpose()?,
+                argument: None,
+            })
+            .await?;
         match success {
             Success::Resolved(line) => Ok(line),
             _ => Err(PieError::Mismatched {
@@ -189,12 +192,14 @@ impl PieClient {
     /// # Errors
     /// Returns [`PieError::Unencodable`] if any line or viewer exceeds its length
     /// limit, and [`PieError`] if the provider cannot be reached or refuses.
-    pub fn set_placeholders_batch(
+    pub async fn set_placeholders_batch(
         &self,
         lines: &[(&str, &str)],
     ) -> Result<Vec<ResolvedLine>, PieError> {
         let requests = check_lines(lines)?;
-        let success = self.send(&Request::SetPlaceholdersBatch { requests })?;
+        let success = self
+            .send(&Request::SetPlaceholdersBatch { requests })
+            .await?;
         match success {
             Success::ResolvedBatch { results } => Ok(results),
             _ => Err(PieError::Mismatched {
@@ -208,18 +213,20 @@ impl PieClient {
     ///
     /// # Errors
     /// Returns [`PieError`] if the provider cannot be reached or refuses.
-    pub fn get_placeholder_value(
+    pub async fn get_placeholder_value(
         &self,
         viewer: Option<&str>,
         id: &str,
     ) -> Result<Option<String>, PieError> {
-        let success = self.send(&Request::GetPlaceholderValue {
-            id: check_length(id, MAX_ID_LENGTH)?,
-            viewer: viewer
-                .map(|name| check_length(name, MAX_ID_LENGTH))
-                .transpose()?,
-            argument: None,
-        })?;
+        let success = self
+            .send(&Request::GetPlaceholderValue {
+                id: check_length(id, MAX_ID_LENGTH)?,
+                viewer: viewer
+                    .map(|name| check_length(name, MAX_ID_LENGTH))
+                    .transpose()?,
+                argument: None,
+            })
+            .await?;
         match success {
             Success::Value { value, .. } => Ok(value),
             _ => Err(PieError::Mismatched {
@@ -233,8 +240,10 @@ impl PieClient {
     ///
     /// # Errors
     /// Returns [`PieError`] if the provider cannot be reached or refuses.
-    pub fn get_registered_placeholders(&self) -> Result<Vec<RegisteredPlaceholder>, PieError> {
-        let success = self.send(&Request::GetRegisteredPlaceholders)?;
+    pub async fn get_registered_placeholders(
+        &self,
+    ) -> Result<Vec<RegisteredPlaceholder>, PieError> {
+        let success = self.send(&Request::GetRegisteredPlaceholders).await?;
         match success {
             Success::Registered { placeholders } => Ok(placeholders),
             _ => Err(PieError::Mismatched {
@@ -256,20 +265,22 @@ impl PieClient {
     /// namespace or a name is malformed or reserved. A namespace containing an
     /// underscore is malformed, because the namespace of `%a_b%` is everything
     /// before the first underscore.
-    pub fn register_expansion(
+    pub async fn register_expansion(
         &self,
         namespace: &str,
         names: &[&str],
         cache: Cache,
     ) -> Result<Registered, PieError> {
-        let success = self.send(&Request::RegisterExpansion {
-            namespace: check_length(namespace, MAX_ID_LENGTH)?,
-            placeholders: names
-                .iter()
-                .map(|name| check_length(name, MAX_ID_LENGTH))
-                .collect::<Result<Vec<_>, _>>()?,
-            cache,
-        })?;
+        let success = self
+            .send(&Request::RegisterExpansion {
+                namespace: check_length(namespace, MAX_ID_LENGTH)?,
+                placeholders: names
+                    .iter()
+                    .map(|name| check_length(name, MAX_ID_LENGTH))
+                    .collect::<Result<Vec<_>, _>>()?,
+                cache,
+            })
+            .await?;
         match success {
             Success::RegisteredExpansion {
                 placeholders,
@@ -290,8 +301,8 @@ impl PieClient {
     ///
     /// # Errors
     /// Returns [`PieError`] if the provider cannot be reached or refuses.
-    pub fn unregister_expansion(&self) -> Result<Vec<String>, PieError> {
-        let success = self.send(&Request::UnregisterExpansion)?;
+    pub async fn unregister_expansion(&self) -> Result<Vec<String>, PieError> {
+        let success = self.send(&Request::UnregisterExpansion).await?;
         match success {
             Success::Unregistered { namespaces } => Ok(namespaces),
             _ => Err(PieError::Mismatched {
