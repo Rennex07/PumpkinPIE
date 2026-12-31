@@ -183,18 +183,15 @@ impl CommandSuggestionHandler for PieSuggestions {
         let prefix = typed[start..].to_ascii_lowercase();
 
         let lang = Language::for_sender(&sender);
-        let values = plugin::registered()
+        let values = plugin::suggest_placeholders(&prefix, MAX_SUGGESTIONS)
             .into_iter()
-            .filter(|entry| entry.id.starts_with(&prefix))
-            .take(MAX_SUGGESTIONS)
-            .map(|entry| {
-                let description = if entry.source == pumpkin_pie::PROVIDER {
-                    lang.builtin(&entry.id)
-                } else {
-                    lang.format("suggestion.expansion", &[("source", &entry.source)])
+            .map(|(id, source)| {
+                let description = match source {
+                    Some(source) => lang.format("suggestion.expansion", &[("source", &source)]),
+                    None => lang.builtin(&id),
                 };
                 CommandSuggestion {
-                    value: format!("%{}%", entry.id),
+                    value: format!("%{id}%"),
                     tooltip: Some(TextComponent::text(&description)),
                 }
             })

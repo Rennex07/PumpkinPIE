@@ -317,6 +317,14 @@ pub static BUILTINS: &[Builtin] = &[
 /// Looks a built in up by id, ignoring case.
 #[must_use]
 pub fn find(id: &str) -> Option<&'static Builtin> {
+    let bytes = id.as_bytes();
+    if bytes.len() < 8 || bytes[6] != b'_' {
+        return None;
+    }
+    let prefix = &id[..7];
+    if !prefix.eq_ignore_ascii_case("player_") && !prefix.eq_ignore_ascii_case("server_") {
+        return None;
+    }
     BUILTINS
         .iter()
         .find(|builtin| builtin.id.eq_ignore_ascii_case(id))

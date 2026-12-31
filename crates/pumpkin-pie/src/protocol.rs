@@ -254,10 +254,13 @@ impl Response {
     }
 }
 
+const DEFAULT_ENCODE_CAPACITY: usize = 256;
+
 /// Encodes a value to bytes, refusing anything oversized.
 pub fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, ProtocolError> {
     let mut writer = LimitedWriter {
-        bytes: Vec::new(),
+        bytes: Vec::with_capacity(DEFAULT_ENCODE_CAPACITY),
+        limit: MAX_MESSAGE_BYTES,
         too_large: false,
     };
     serde_json::to_writer(&mut writer, value).map_err(|_| {
@@ -270,14 +273,87 @@ pub fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, ProtocolError> {
     Ok(writer.bytes)
 }
 
+/// Streams a [`Success::ResolvedBatch`] JSON response into a single bounded buffer.
+///
+/// Writes each line once directly into the final wire buffer instead of
+/// encoding each line into a temporary buffer to measure it and then encoding
+/// the whole response again.
+pub struct BatchEncoder {
+    writer: LimitedWriter,
+    count: usize,
+}
+
+impl BatchEncoder {
+    const PREFIX: &'static [u8] = br#"{"ok":true,"resolved_batch":{"results":["#;
+    const SUFFIX: &'static [u8] = br#"]}}"#;
+
+    /// Starts a batch response bounded to `limit` bytes (capped at
+    /// [`MAX_MESSAGE_BYTES`]).
+    pub fn new(limit: usize, capacity_hint: usize) -> Result<Self, ProtocolError> {
+        let limit = limit.min(MAX_MESSAGE_BYTES);
+        let body_limit = limit.saturating_sub(Self::SUFFIX.len());
+        let capacity = capacity_hint.min(limit).max(Self::PREFIX.len());
+        let mut writer = LimitedWriter {
+            bytes: Vec::with_capacity(capacity),
+            limit: body_limit,
+            too_large: false,
+        };
+        writer
+            .write_all(Self::PREFIX)
+            .map_err(|_| ProtocolError::TooLarge)?;
+        Ok(Self { writer, count: 0 })
+    }
+
+    /// Appends an already-resolved line.
+    pub fn push(&mut self, line: &ResolvedLine) -> Result<(), ProtocolError> {
+        self.push_parts(&line.text, &line.unresolved)
+    }
+
+    /// Appends a resolved line from borrowed text and unresolved ids, avoiding
+    /// cloning unchanged lines.
+    pub fn push_parts(&mut self, text: &str, unresolved: &[String]) -> Result<(), ProtocolError> {
+        #[derive(Serialize)]
+        struct BorrowedResolvedLine<'a> {
+            text: &'a str,
+            unresolved: &'a [String],
+        }
+
+        if self.count > 0 {
+            self.writer
+                .write_all(b",")
+                .map_err(|_| ProtocolError::TooLarge)?;
+        }
+        let item = BorrowedResolvedLine { text, unresolved };
+        serde_json::to_writer(&mut self.writer, &item).map_err(|_| {
+            if self.writer.too_large {
+                ProtocolError::TooLarge
+            } else {
+                ProtocolError::NotJson
+            }
+        })?;
+        self.count += 1;
+        Ok(())
+    }
+
+    /// Closes the JSON wrapper and returns the encoded response bytes.
+    pub fn finish(mut self) -> Result<Vec<u8>, ProtocolError> {
+        self.writer.limit = self.writer.limit.saturating_add(Self::SUFFIX.len());
+        self.writer
+            .write_all(Self::SUFFIX)
+            .map_err(|_| ProtocolError::TooLarge)?;
+        Ok(self.writer.bytes)
+    }
+}
+
 struct LimitedWriter {
     bytes: Vec<u8>,
+    limit: usize,
     too_large: bool,
 }
 
 impl Write for LimitedWriter {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        if data.len() > MAX_MESSAGE_BYTES.saturating_sub(self.bytes.len()) {
+        if data.len() > self.limit.saturating_sub(self.bytes.len()) {
             self.too_large = true;
             return Err(io::Error::other("message too large"));
         }

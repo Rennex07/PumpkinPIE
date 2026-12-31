@@ -5,6 +5,7 @@
 //! long as they pick different namespaces.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use crate::protocol::{Cache, ProtocolError, check_name, check_namespace};
 
@@ -39,7 +40,7 @@ impl Expansion {
 /// The provider's expansion table.
 #[derive(Debug, Default)]
 pub struct Registry {
-    expansions: BTreeMap<String, Expansion>,
+    expansions: BTreeMap<String, Arc<Expansion>>,
 }
 
 impl Registry {
@@ -65,12 +66,12 @@ impl Registry {
 
     /// Every registered expansion, sorted by namespace.
     pub fn all(&self) -> impl Iterator<Item = &Expansion> {
-        self.expansions.values()
+        self.expansions.values().map(Arc::as_ref)
     }
 
     #[must_use]
     pub fn get(&self, namespace: &str) -> Option<&Expansion> {
-        self.expansions.get(namespace)
+        self.expansions.get(namespace).map(Arc::as_ref)
     }
 
     /// Claims or updates a namespace, normalising its case.
@@ -96,25 +97,25 @@ impl Registry {
             cleaned.insert(name);
         }
 
-        let expansion = self
-            .expansions
-            .entry(key.clone())
-            .or_insert_with(|| Expansion {
-                namespace: key.clone(),
-                source: source.to_string(),
-                names: BTreeSet::new(),
-                cache: Cache::Never,
-            });
-        expansion.source = source.to_string();
-        expansion.names = cleaned;
         // Stored as the clamped TTL rather than the request, so `Cache::Never`
         // would otherwise be indistinguishable from a TTL that clamped to zero.
-        expansion.cache = match cache.effective_ttl_ms() {
+        let effective_cache = match cache.effective_ttl_ms() {
             0 => Cache::Never,
             ms => Cache::Ttl { ms },
         };
+        let expansion = Arc::new(Expansion {
+            namespace: key.clone(),
+            source: source.to_string(),
+            names: cleaned,
+            cache: effective_cache,
+        });
+        self.expansions.insert(key.clone(), expansion);
 
-        Ok(self.expansions.get(&key).expect("entry was just inserted"))
+        Ok(self
+            .expansions
+            .get(&key)
+            .map(Arc::as_ref)
+            .expect("entry was just inserted"))
     }
 
     /// Forgets every expansion `source` claimed, returning the namespaces.
@@ -137,8 +138,29 @@ impl Registry {
     /// `luckperms_prefix` belongs to `luckperms`.
     #[must_use]
     pub fn owner_of(&self, identifier: &str) -> Option<&Expansion> {
-        let lowered = identifier.to_ascii_lowercase();
-        let namespace = lowered.split_once('_')?.0;
+        self.owner_entry(identifier).map(Arc::as_ref)
+    }
+
+    /// Cheap shared handle to the expansion that owns `identifier`, avoiding
+    /// cloning its declared placeholder set on hot lookup paths.
+    #[must_use]
+    pub fn owner_of_arc(&self, identifier: &str) -> Option<Arc<Expansion>> {
+        self.owner_entry(identifier).map(Arc::clone)
+    }
+
+    fn owner_entry(&self, identifier: &str) -> Option<&Arc<Expansion>> {
+        let namespace = identifier.split_once('_')?.0;
+        if namespace.bytes().any(|b| b.is_ascii_uppercase()) {
+            let mut buf = [0u8; 128];
+            if namespace.len() <= buf.len() {
+                buf[..namespace.len()].copy_from_slice(namespace.as_bytes());
+                buf[..namespace.len()].make_ascii_lowercase();
+                let lowered = std::str::from_utf8(&buf[..namespace.len()])
+                    .expect("lowercasing ASCII keeps valid UTF-8");
+                return self.expansions.get(lowered);
+            }
+            return self.expansions.get(&namespace.to_ascii_lowercase());
+        }
         self.expansions.get(namespace)
     }
 }

@@ -14,16 +14,18 @@
 //! value. Nothing here holds a lock across a host call, because the host may
 //! deliver an IPC callback back into this plugin before the call returns.
 
+use std::borrow::Borrow;
 use std::cell::Cell;
-use std::collections::HashMap;
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use pumpkin_pie::builtins::{self, ResolveContext};
 use pumpkin_pie::expansion::{Expansion, Registry};
 use pumpkin_pie::protocol::{
-    MAX_BATCH_LINES, MAX_ID_LENGTH, MAX_MESSAGE_BYTES, MAX_TEXT_LENGTH, ProtocolError,
-    RegisteredPlaceholder, Request, ResolvedLine, Response, Success, decode_request, encode,
+    BatchEncoder, MAX_BATCH_LINES, MAX_ID_LENGTH, MAX_MESSAGE_BYTES, MAX_TEXT_LENGTH,
+    ProtocolError, RegisteredPlaceholder, Request, ResolvedLine, Response, Success, decode_request,
+    encode,
 };
 use pumpkin_pie::{IpcMessage, PluginId};
 use pumpkin_plugin_api::{
@@ -44,17 +46,189 @@ const MAX_CALLBACKS_PER_LINE: usize = 16;
 /// What one expansion's value is cached against.
 type CacheKey = (String, String, String, Option<String>);
 
-/// One expansion's cached values, keyed by viewer and placeholder.
-type ExpansionCache = HashMap<CacheKey, Cached>;
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct SharedKey(Arc<CacheKey>);
+
+impl Borrow<CacheKey> for SharedKey {
+    fn borrow(&self) -> &CacheKey {
+        self.0.as_ref()
+    }
+}
 
 const MAX_CACHE_ENTRIES: usize = 4096;
 const MAX_CACHE_BYTES: usize = 4 * MAX_MESSAGE_BYTES;
+const CACHE_PRUNE_INTERVAL: usize = 256;
 
 /// A cached expansion value, and when it was stored.
 struct Cached {
     value: Option<String>,
     stored: Instant,
     ttl: Duration,
+    size: usize,
+    seq: u64,
+}
+
+/// Bounded FIFO expansion cache with incremental byte tracking and amortized
+/// expiry pruning.
+struct ExpansionCache {
+    entries: HashMap<SharedKey, Cached>,
+    order: VecDeque<(u64, SharedKey)>,
+    next_seq: u64,
+    used_bytes: usize,
+    inserts_since_prune: usize,
+}
+
+impl ExpansionCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            next_seq: 0,
+            used_bytes: 0,
+            inserts_since_prune: 0,
+        }
+    }
+
+    fn get(&mut self, key: &CacheKey, now: Instant) -> Option<Option<String>> {
+        let entry = self.entries.get(key)?;
+        if now.saturating_duration_since(entry.stored) >= entry.ttl {
+            if let Some(removed) = self.entries.remove(key) {
+                self.used_bytes -= removed.size;
+            }
+            return None;
+        }
+        Some(entry.value.clone())
+    }
+
+    fn insert(
+        &mut self,
+        key: CacheKey,
+        value: Option<String>,
+        ttl: Duration,
+        now: Instant,
+        max_entries: usize,
+        max_bytes: usize,
+    ) {
+        if let Some(removed) = self.entries.remove(&key) {
+            self.used_bytes -= removed.size;
+        }
+        let size = entry_size(&key, &value);
+        if max_entries == 0 || size > max_bytes {
+            self.compact_order_if_needed();
+            return;
+        }
+
+        // Drain already-expired (or superseded) entries at the front in O(1)
+        // amortized time, and only sweep the full table periodically to bound
+        // mixed-TTL garbage without scanning on every insert.
+        self.drain_expired_front(now);
+        self.inserts_since_prune = self.inserts_since_prune.wrapping_add(1);
+        if self.inserts_since_prune >= CACHE_PRUNE_INTERVAL {
+            self.prune_expired(now);
+        }
+
+        while self.entries.len() >= max_entries || size > max_bytes.saturating_sub(self.used_bytes)
+        {
+            let Some((seq, oldest)) = self.order.pop_front() else {
+                break;
+            };
+            let matches_live = self
+                .entries
+                .get(&oldest)
+                .is_some_and(|item| item.seq == seq);
+            if matches_live && let Some(item) = self.entries.remove(&oldest) {
+                self.used_bytes -= item.size;
+            }
+        }
+
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let shared = SharedKey(Arc::new(key));
+        self.order.push_back((seq, shared.clone()));
+        self.entries.insert(
+            shared,
+            Cached {
+                value,
+                stored: now,
+                ttl,
+                size,
+                seq,
+            },
+        );
+        self.used_bytes += size;
+        self.compact_order_if_needed();
+    }
+
+    fn retain_source_not(&mut self, sender: &str) {
+        let mut removed_bytes = 0usize;
+        self.entries.retain(|key, item| {
+            let keep = key.0.0 != sender;
+            if !keep {
+                removed_bytes += item.size;
+            }
+            keep
+        });
+        self.used_bytes -= removed_bytes;
+        self.compact_order_if_needed();
+    }
+
+    fn drain_expired_front(&mut self, now: Instant) {
+        while let Some((seq, key)) = self.order.front() {
+            let expired = match self.entries.get(key) {
+                Some(item) if item.seq == *seq => {
+                    now.saturating_duration_since(item.stored) >= item.ttl
+                }
+                _ => {
+                    self.order.pop_front();
+                    continue;
+                }
+            };
+            if !expired {
+                break;
+            }
+            if let Some((_, old_key)) = self.order.pop_front()
+                && let Some(item) = self.entries.remove(&old_key)
+            {
+                self.used_bytes -= item.size;
+            }
+        }
+    }
+
+    fn prune_expired(&mut self, now: Instant) {
+        self.inserts_since_prune = 0;
+        let mut removed_bytes = 0usize;
+        self.entries.retain(|_, item| {
+            let keep = now.saturating_duration_since(item.stored) < item.ttl;
+            if !keep {
+                removed_bytes += item.size;
+            }
+            keep
+        });
+        self.used_bytes -= removed_bytes;
+        self.compact_order_if_needed();
+    }
+
+    fn compact_order_if_needed(&mut self) {
+        if self.order.len() > self.entries.len().saturating_mul(2).saturating_add(64) {
+            self.order
+                .retain(|(seq, key)| self.entries.get(key).is_some_and(|item| item.seq == *seq));
+        }
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, key: &CacheKey) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    #[cfg(test)]
+    fn used_bytes(&self) -> usize {
+        self.used_bytes
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
 }
 
 fn entry_size(key: &CacheKey, value: &Option<String>) -> usize {
@@ -75,12 +249,7 @@ fn cache_key(source: &str, viewer: &str, id: &str, argument: Option<&str>) -> Ca
 }
 
 fn cache_get(cache: &mut ExpansionCache, key: &CacheKey, now: Instant) -> Option<Option<String>> {
-    let entry = cache.get(key)?;
-    if now.saturating_duration_since(entry.stored) >= entry.ttl {
-        cache.remove(key);
-        return None;
-    }
-    Some(entry.value.clone())
+    cache.get(key, now)
 }
 
 fn cache_insert(
@@ -92,36 +261,7 @@ fn cache_insert(
     max_entries: usize,
     max_bytes: usize,
 ) {
-    cache.retain(|_, item| now.saturating_duration_since(item.stored) < item.ttl);
-    cache.remove(&key);
-    let size = entry_size(&key, &value);
-    if max_entries == 0 || size > max_bytes {
-        return;
-    }
-    let mut used: usize = cache
-        .iter()
-        .map(|(key, item)| entry_size(key, &item.value))
-        .sum();
-    while cache.len() >= max_entries || size > max_bytes.saturating_sub(used) {
-        let Some(oldest) = cache
-            .iter()
-            .min_by_key(|(_, item)| item.stored)
-            .map(|(key, _)| key.clone())
-        else {
-            break;
-        };
-        if let Some(item) = cache.remove(&oldest) {
-            used -= entry_size(&oldest, &item.value);
-        }
-    }
-    cache.insert(
-        key,
-        Cached {
-            value,
-            stored: now,
-            ttl,
-        },
-    );
+    cache.insert(key, value, ttl, now, max_entries, max_bytes);
 }
 
 /// Everything the provider owns.
@@ -141,7 +281,7 @@ static STATE: OnceLock<State> = OnceLock::new();
 fn state() -> &'static State {
     STATE.get_or_init(|| State {
         registry: Mutex::new(Registry::new()),
-        cache: Mutex::new(HashMap::new()),
+        cache: Mutex::new(ExpansionCache::new()),
         server: OnceLock::new(),
     })
 }
@@ -178,29 +318,43 @@ pub(crate) async fn try_resolve_line(
     viewer_name: Option<&str>,
     text: &str,
 ) -> Result<ResolvedLine, ProtocolError> {
+    if !text.as_bytes().contains(&b'%') {
+        if text.len() > MAX_MESSAGE_BYTES {
+            return Err(ProtocolError::TooLarge);
+        }
+        return Ok(ResolvedLine {
+            text: text.to_string(),
+            unresolved: Vec::new(),
+        });
+    }
     let server = server();
     let viewer = viewer_name.and_then(|name| server.get_player_by_name(name));
-    let viewer_key = viewer_name.unwrap_or_default().to_string();
+    try_resolve_line_with_viewer(viewer_name, viewer.as_ref(), text).await
+}
+
+async fn try_resolve_line_with_viewer(
+    viewer_name: Option<&str>,
+    viewer: Option<&Player>,
+    text: &str,
+) -> Result<ResolvedLine, ProtocolError> {
+    if !text.as_bytes().contains(&b'%') {
+        if text.len() > MAX_MESSAGE_BYTES {
+            return Err(ProtocolError::TooLarge);
+        }
+        return Ok(ResolvedLine {
+            text: text.to_string(),
+            unresolved: Vec::new(),
+        });
+    }
+    let viewer_key = viewer_name.unwrap_or_default();
     let budget = Cell::new(MAX_CALLBACKS_PER_LINE);
 
-    let mut values = std::collections::HashMap::new();
-    for token in pumpkin_pie::tokens::find(text) {
-        let value = resolve_one(
-            viewer.as_ref(),
-            &viewer_key,
-            &token.id,
-            token.argument.as_deref(),
-            &budget,
-        )
-        .await;
-        values.insert((token.id, token.argument), value);
-    }
-    let result = pumpkin_pie::tokens::try_substitute(text, MAX_MESSAGE_BYTES, |id, argument| {
-        values
-            .remove(&(id.to_owned(), argument.map(str::to_owned)))
-            .flatten()
-    })
-    .map_err(|_| ProtocolError::TooLarge)?;
+    let result =
+        pumpkin_pie::tokens::try_substitute_async(text, MAX_MESSAGE_BYTES, async |id, argument| {
+            resolve_one(viewer, viewer_key, id, argument, &budget).await
+        })
+        .await
+        .map_err(|_| ProtocolError::TooLarge)?;
     Ok(ResolvedLine {
         text: result.text,
         unresolved: result.unresolved,
@@ -226,11 +380,17 @@ async fn resolve_one(
         return builtin.resolve(&context).await;
     }
 
-    let expansion = lock(&state().registry).owner_of(id)?.clone();
-    let key = cache_key(&expansion.source, viewer_key, id, argument);
-    if let Some(cached) = cached(&expansion, &key) {
-        return cached;
-    }
+    let expansion = lock(&state().registry).owner_of_arc(id)?;
+    let ttl_ms = expansion.ttl_ms();
+    let key = if ttl_ms > 0 {
+        let key = cache_key(&expansion.source, viewer_key, id, argument);
+        if let Some(cached) = cache_get(&mut lock(&state().cache), &key, Instant::now()) {
+            return cached;
+        }
+        Some(key)
+    } else {
+        None
+    };
 
     if budget.get() == 0 {
         warn!("callback budget spent, leaving {id} alone");
@@ -245,7 +405,17 @@ async fn resolve_one(
         argument,
     )?;
     let value = ask_expansion(&expansion.source, &request).await;
-    store(&expansion, key, value.clone());
+    if let Some(key) = key {
+        cache_insert(
+            &mut lock(&state().cache),
+            key,
+            value.clone(),
+            Duration::from_millis(ttl_ms),
+            Instant::now(),
+            MAX_CACHE_ENTRIES,
+            MAX_CACHE_BYTES,
+        );
+    }
     value
 }
 
@@ -267,30 +437,6 @@ fn callback_request(
         viewer,
         argument: argument.map(str::to_string),
     })
-}
-
-/// Reads a cached value if it is still inside its expansion's TTL.
-fn cached(expansion: &Expansion, key: &CacheKey) -> Option<Option<String>> {
-    if expansion.ttl_ms() == 0 {
-        return None;
-    }
-    cache_get(&mut lock(&state().cache), key, Instant::now())
-}
-
-/// Stores a value if the expansion asked for a TTL.
-fn store(expansion: &Expansion, key: CacheKey, value: Option<String>) {
-    if expansion.ttl_ms() == 0 {
-        return;
-    }
-    cache_insert(
-        &mut lock(&state().cache),
-        key,
-        value,
-        Duration::from_millis(expansion.ttl_ms()),
-        Instant::now(),
-        MAX_CACHE_ENTRIES,
-        MAX_CACHE_BYTES,
-    );
 }
 
 /// Every placeholder the provider knows, built in and contributed.
@@ -317,6 +463,43 @@ pub fn registered() -> Vec<RegisteredPlaceholder> {
     }
     entries.sort_by(|left, right| left.id.cmp(&right.id));
     entries.dedup_by(|left, right| left.id == right.id);
+    entries
+}
+
+/// Returns up to `limit` ids matching lowercase `prefix` and the source for
+/// each expansion. Builtins have no expansion source.
+pub fn suggest_placeholders(prefix: &str, limit: usize) -> Vec<(String, Option<String>)> {
+    let mut entries: Vec<(String, Option<String>)> = builtins::BUILTINS
+        .iter()
+        .filter(|builtin| builtin.id.starts_with(prefix))
+        .map(|builtin| (builtin.id.to_owned(), None))
+        .collect();
+
+    for expansion in lock(&state().registry).all() {
+        let namespace = expansion.namespace.as_str();
+        let name_prefix = if prefix.is_empty() || namespace.starts_with(prefix) {
+            ""
+        } else if prefix.len() > namespace.len()
+            && prefix.starts_with(namespace)
+            && prefix.as_bytes()[namespace.len()] == b'_'
+        {
+            &prefix[namespace.len() + 1..]
+        } else {
+            continue;
+        };
+        for name in &expansion.names {
+            if name.starts_with(name_prefix) {
+                entries.push((
+                    format!("{namespace}_{name}"),
+                    Some(expansion.source.clone()),
+                ));
+            }
+        }
+    }
+
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
+    entries.dedup_by(|left, right| left.0 == right.0);
+    entries.truncate(limit);
     entries
 }
 
@@ -348,9 +531,9 @@ pub(crate) fn expansion_summary_for(lang: &Language) -> Vec<String> {
         .collect()
 }
 
-/// Handles one decoded request.
-async fn handle(sender: &str, request: Request) -> Response {
-    match request {
+/// Handles one decoded request and returns the encoded wire response.
+async fn handle(sender: &str, request: Request) -> Vec<u8> {
+    let response = match request {
         Request::Ping => Response::success(Success::Ping {
             protocol: pumpkin_pie::PROTOCOL_VERSION,
             name: pumpkin_pie::PROVIDER.to_string(),
@@ -392,7 +575,7 @@ async fn handle(sender: &str, request: Request) -> Response {
         }
         Request::SetPlaceholders { text, viewer, .. } => {
             if let Err(error) = check_text(&text) {
-                return Response::from_error(error);
+                return encode_response(&Response::from_error(error));
             }
             match try_resolve_line(viewer.as_deref(), &text).await {
                 Ok(line) => Response::success(Success::Resolved(line)),
@@ -401,14 +584,24 @@ async fn handle(sender: &str, request: Request) -> Response {
         }
         Request::SetPlaceholdersBatch { requests } => {
             if requests.len() > MAX_BATCH_LINES {
-                return Response::failure(format!("at most {MAX_BATCH_LINES} lines per batch"));
+                return encode_response(&Response::failure(format!(
+                    "at most {MAX_BATCH_LINES} lines per batch"
+                )));
             }
-            resolve_batch(
+            let server = server();
+            return match resolve_batch(
                 &requests,
-                async |line| try_resolve_line(line.viewer.as_deref(), &line.text).await,
+                |name| server.get_player_by_name(name),
+                async |viewer_name, viewer, text| {
+                    try_resolve_line_with_viewer(viewer_name, viewer, text).await
+                },
                 MAX_MESSAGE_BYTES,
             )
             .await
+            {
+                Ok(bytes) => bytes,
+                Err(response) => encode_response(&response),
+            };
         }
         Request::GetPlaceholderValue {
             id,
@@ -416,10 +609,10 @@ async fn handle(sender: &str, request: Request) -> Response {
             argument,
         } => {
             if id.len() > MAX_ID_LENGTH {
-                return Response::from_error(ProtocolError::TooLong {
+                return encode_response(&Response::from_error(ProtocolError::TooLong {
                     field: "id".to_string(),
                     limit: MAX_ID_LENGTH,
-                });
+                }));
             }
             let budget = Cell::new(MAX_CALLBACKS_PER_LINE);
             let viewer_key = viewer.clone().unwrap_or_default();
@@ -446,7 +639,8 @@ async fn handle(sender: &str, request: Request) -> Response {
             }
         }
         Request::OnRequest { .. } => Response::failure("the provider does not provide expansions"),
-    }
+    };
+    encode_response(&response)
 }
 
 /// The reserved namespace a built in belongs to.
@@ -464,36 +658,40 @@ fn check_text(text: &str) -> Result<(), ProtocolError> {
     Ok(())
 }
 
-async fn resolve_batch(
+async fn resolve_batch<V>(
     requests: &[pumpkin_pie::protocol::Line],
-    mut resolve: impl AsyncFnMut(&pumpkin_pie::protocol::Line) -> Result<ResolvedLine, ProtocolError>,
+    mut lookup_viewer: impl FnMut(&str) -> Option<V>,
+    mut resolve: impl AsyncFnMut(Option<&str>, Option<&V>, &str) -> Result<ResolvedLine, ProtocolError>,
     limit: usize,
-) -> Response {
+) -> Result<Vec<u8>, Response> {
     for line in requests {
         if let Err(error) = check_text(&line.text) {
-            return Response::from_error(error);
+            return Err(Response::from_error(error));
         }
     }
-    // Reserve space for the response wrapper and separators. Each line is
-    // serialized separately to account for JSON escaping as well as text.
-    let mut remaining = limit.saturating_sub(64);
-    let mut results = Vec::new();
+    let capacity_hint = 64usize.saturating_add(requests.len().saturating_mul(48));
+    let mut encoder = BatchEncoder::new(limit, capacity_hint).map_err(Response::from_error)?;
+    let mut viewers: HashMap<&str, Option<V>> = HashMap::new();
     for line in requests {
-        let result = match resolve(line).await {
-            Ok(result) => result,
-            Err(error) => return Response::from_error(error),
-        };
-        let size = match encode(&result) {
-            Ok(bytes) => bytes.len().saturating_add(1),
-            Err(error) => return Response::from_error(error),
-        };
-        if size > remaining {
-            return Response::from_error(ProtocolError::TooLarge);
+        if !line.text.as_bytes().contains(&b'%') {
+            encoder
+                .push_parts(&line.text, &[])
+                .map_err(Response::from_error)?;
+            continue;
         }
-        remaining -= size;
-        results.push(result);
+        let viewer_name = line.viewer.as_deref();
+        let viewer = viewer_name.and_then(|name| {
+            viewers
+                .entry(name)
+                .or_insert_with(|| lookup_viewer(name))
+                .as_ref()
+        });
+        let result = resolve(viewer_name, viewer, &line.text)
+            .await
+            .map_err(Response::from_error)?;
+        encoder.push(&result).map_err(Response::from_error)?;
     }
-    Response::success(Success::ResolvedBatch { results })
+    encoder.finish().map_err(Response::from_error)
 }
 
 fn encode_response(response: &Response) -> Vec<u8> {
@@ -505,7 +703,7 @@ fn encode_response(response: &Response) -> Vec<u8> {
 
 /// Drops anything cached for `sender`, which a re-register invalidates.
 fn forget(sender: &str) {
-    lock(&state().cache).retain(|key, _| key.0 != sender);
+    lock(&state().cache).retain_source_not(sender);
 }
 
 /// Asks the plugin that owns an expansion for one of its placeholders.
@@ -587,8 +785,8 @@ impl Plugin for PumpkinPie {
                 return Ok(encode(&Response::from_error(error)).unwrap_or_default());
             }
         };
-        let response = handle(&sender, request).await;
-        Ok(encode_response(&response))
+        let bytes = handle(&sender, request).await;
+        Ok(bytes)
     }
 }
 
@@ -744,11 +942,97 @@ mod tests {
     }
 
     #[test]
+    fn cache_tracks_used_bytes_accurately_across_overwrite_expiry_eviction_and_forget() {
+        let mut cache = ExpansionCache::new();
+        let now = Instant::now();
+        let ttl = Duration::from_secs(5);
+        let a = cache_key("alpha", "Steve", "alpha_a", None);
+        let b = cache_key("alpha", "Steve", "alpha_b", Some("arg"));
+        let c = cache_key("beta", "Alex", "beta_c", None);
+
+        let a1 = Some("one".to_string());
+        let a2 = Some("longer_value".to_string());
+        let b_val = Some("bb".to_string());
+        let c_val = Some("ccc".to_string());
+
+        cache_insert(&mut cache, a.clone(), a1.clone(), ttl, now, 10, 1000);
+        assert_eq!(cache.used_bytes(), entry_size(&a, &a1));
+
+        // Overwrite replaces byte count cleanly.
+        cache_insert(&mut cache, a.clone(), a2.clone(), ttl, now, 10, 1000);
+        assert_eq!(cache.used_bytes(), entry_size(&a, &a2));
+        assert_eq!(cache.len(), 1);
+
+        cache_insert(
+            &mut cache,
+            b.clone(),
+            b_val.clone(),
+            Duration::from_secs(1),
+            now,
+            10,
+            1000,
+        );
+        cache_insert(&mut cache, c.clone(), c_val.clone(), ttl, now, 10, 1000);
+        assert_eq!(
+            cache.used_bytes(),
+            entry_size(&a, &a2) + entry_size(&b, &b_val) + entry_size(&c, &c_val)
+        );
+
+        // Lazy expiry on lookup frees bytes.
+        assert_eq!(
+            cache_get(&mut cache, &b, now + Duration::from_secs(1)),
+            None
+        );
+        assert_eq!(
+            cache.used_bytes(),
+            entry_size(&a, &a2) + entry_size(&c, &c_val)
+        );
+
+        // Forgetting a source drops only its entries and decrements bytes.
+        cache.retain_source_not("alpha");
+        assert!(!cache.contains_key(&a));
+        assert!(cache.contains_key(&c));
+        assert_eq!(cache.used_bytes(), entry_size(&c, &c_val));
+    }
+
+    #[test]
+    fn cache_evicts_fifo_past_capacity_and_prunes_periodically() {
+        let mut cache = ExpansionCache::new();
+        let now = Instant::now();
+        let ttl = Duration::from_secs(10);
+        let max_entries = 16;
+        let mut expected_bytes = 0usize;
+
+        for i in 0..(CACHE_PRUNE_INTERVAL + 20) {
+            let key = cache_key("s", "v", &format!("s_{i}"), None);
+            let value = Some(format!("v{i}"));
+            let size = entry_size(&key, &value);
+            cache_insert(
+                &mut cache,
+                key,
+                value,
+                ttl,
+                now + Duration::from_millis(i as u64),
+                max_entries,
+                100_000,
+            );
+            assert!(cache.len() <= max_entries);
+            expected_bytes = size;
+        }
+        assert_eq!(cache.len(), max_entries);
+        // The last entry is retained and the first entry was evicted.
+        assert!(!cache.contains_key(&cache_key("s", "v", "s_0", None)));
+        let last = cache_key("s", "v", &format!("s_{}", CACHE_PRUNE_INTERVAL + 19), None);
+        assert!(cache.contains_key(&last));
+        assert!(cache.used_bytes() >= expected_bytes);
+    }
+
+    #[test]
     fn batch_rejects_oversized_middle_line_before_resolving() {
         let lines = vec![
             Line {
                 viewer: Some("a".into()),
-                text: "first".into(),
+                text: "%first%".into(),
             },
             Line {
                 viewer: Some("b".into()),
@@ -756,18 +1040,20 @@ mod tests {
             },
             Line {
                 viewer: Some("c".into()),
-                text: "last".into(),
+                text: "%last%".into(),
             },
         ];
         let mut calls = 0;
         let response = run_ready(resolve_batch(
             &lines,
-            async |_| {
+            |_| Some(()),
+            async |_, _, _| {
                 calls += 1;
                 unreachable!()
             },
             MAX_MESSAGE_BYTES,
-        ));
+        ))
+        .expect_err("expected failure response");
         assert!(!response.ok);
         assert_eq!(calls, 0);
         assert!(!decode_response(&encode_response(&response)).unwrap().ok);
@@ -779,20 +1065,24 @@ mod tests {
             .into_iter()
             .map(|name| Line {
                 viewer: Some(name.into()),
-                text: "x".into(),
+                text: "%x%".into(),
             })
             .collect();
-        let response = run_ready(resolve_batch(
+        let bytes = run_ready(resolve_batch(
             &lines,
-            async |line| {
+            |name| Some(name.to_owned()),
+            async |_, viewer, _| {
                 Ok(ResolvedLine {
-                    text: line.viewer.clone().unwrap(),
+                    text: viewer.cloned().unwrap(),
                     unresolved: vec![],
                 })
             },
             MAX_MESSAGE_BYTES,
-        ));
-        let Success::ResolvedBatch { results } = response.into_success().unwrap() else {
+        ))
+        .expect("expected encoded batch");
+        let Success::ResolvedBatch { results } =
+            decode_response(&bytes).unwrap().into_success().unwrap()
+        else {
             panic!("expected batch");
         };
         assert_eq!(
@@ -802,6 +1092,79 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["a", "b", "c"]
         );
+        // Output matches standard Response encoding byte-for-byte.
+        let reference = encode(&Response::success(Success::ResolvedBatch { results })).unwrap();
+        assert_eq!(bytes, reference);
+    }
+
+    #[test]
+    fn batch_fast_paths_plain_lines_and_caches_viewer_lookups() {
+        let lines = vec![
+            Line {
+                viewer: Some("Steve".into()),
+                text: "plain text".into(),
+            },
+            Line {
+                viewer: Some("Steve".into()),
+                text: "%a%".into(),
+            },
+            Line {
+                viewer: Some("Steve".into()),
+                text: "%b%".into(),
+            },
+            Line {
+                viewer: Some("Alex".into()),
+                text: "also plain".into(),
+            },
+            Line {
+                viewer: Some("Steve".into()),
+                text: "%c%".into(),
+            },
+            Line {
+                viewer: Some("Alex".into()),
+                text: "%d%".into(),
+            },
+        ];
+        let mut lookups = 0usize;
+        let mut resolves = 0usize;
+        let bytes = run_ready(resolve_batch(
+            &lines,
+            |name| {
+                lookups += 1;
+                Some(name.to_owned())
+            },
+            async |_, viewer, text| {
+                resolves += 1;
+                Ok(ResolvedLine {
+                    text: format!("{}:{text}", viewer.map(String::as_str).unwrap_or("-")),
+                    unresolved: vec![],
+                })
+            },
+            MAX_MESSAGE_BYTES,
+        ))
+        .expect("expected encoded batch");
+
+        assert_eq!(lookups, 2, "expected one host lookup per distinct viewer");
+        assert_eq!(resolves, 4, "plain lines must bypass resolution");
+        let Success::ResolvedBatch { results } =
+            decode_response(&bytes).unwrap().into_success().unwrap()
+        else {
+            panic!("expected batch");
+        };
+        assert_eq!(
+            results
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "plain text",
+                "Steve:%a%",
+                "Steve:%b%",
+                "also plain",
+                "Steve:%c%",
+                "Alex:%d%",
+            ]
+        );
     }
 
     #[test]
@@ -809,20 +1172,22 @@ mod tests {
         let lines = vec![
             Line {
                 viewer: None,
-                text: "x".into()
+                text: "%x%".into(),
             };
             3
         ];
         let response = run_ready(resolve_batch(
             &lines,
-            async |_| {
+            |_| Some(()),
+            async |_, _, _| {
                 Ok(ResolvedLine {
                     text: "\"".repeat(20),
                     unresolved: vec![],
                 })
             },
             150,
-        ));
+        ))
+        .expect_err("expected failure response");
         assert!(!response.ok);
         assert!(!decode_response(&encode_response(&response)).unwrap().ok);
         let oversized = Response::success(Success::Value {
