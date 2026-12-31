@@ -126,6 +126,71 @@ mod tokens {
         );
         assert_eq!(out.text, "héllo Steve wörld ☃");
     }
+
+    #[test]
+    fn plain_text_without_percent_fast_paths_cleanly() {
+        use pumpkin_pie::tokens::{try_substitute, try_substitute_async};
+
+        assert!(find("no placeholders here").is_empty());
+        let out = try_substitute("plain text", 10, |_, _| panic!("must not resolve")).unwrap();
+        assert_eq!(out.text, "plain text");
+        assert!(out.unresolved.is_empty());
+        assert!(try_substitute("plain text", 9, |_, _| panic!("must not resolve")).is_err());
+
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let fut = try_substitute_async("plain text", 10, async |_, _| panic!("must not resolve"));
+        let out = match std::pin::pin!(fut).poll(&mut context) {
+            std::task::Poll::Ready(res) => res.unwrap(),
+            std::task::Poll::Pending => panic!("unexpected pending"),
+        };
+        assert_eq!(out.text, "plain text");
+        assert!(out.unresolved.is_empty());
+    }
+
+    #[test]
+    fn async_single_pass_substitution_deduplicates_and_preserves_unresolved() {
+        use pumpkin_pie::tokens::try_substitute_async;
+
+        let mut calls = 0usize;
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let fut = try_substitute_async(
+            "%a% %b:arg% %a% %missing:x% %missing:x%",
+            128,
+            async |id, arg| {
+                calls += 1;
+                match (id, arg) {
+                    ("a", None) => Some("1".into()),
+                    ("b", Some("arg")) => Some("2".into()),
+                    _ => None,
+                }
+            },
+        );
+        let out = match std::pin::pin!(fut).poll(&mut context) {
+            std::task::Poll::Ready(res) => res.unwrap(),
+            std::task::Poll::Pending => panic!("unexpected pending"),
+        };
+        assert_eq!(out.text, "1 2 1 %missing:x% %missing:x%");
+        assert_eq!(out.unresolved, vec!["missing".to_string()]);
+        assert_eq!(calls, 3, "each unique token should resolve once");
+    }
+
+    #[test]
+    fn builtins_find_matches_all_registered_builtins_and_rejects_expansions() {
+        use pumpkin_pie::builtins;
+
+        for builtin in builtins::BUILTINS {
+            assert!(
+                builtin.id.starts_with("player_") || builtin.id.starts_with("server_"),
+                "unexpected builtin prefix: {}",
+                builtin.id
+            );
+            assert!(builtins::find(builtin.id).is_some());
+            assert!(builtins::find(&builtin.id.to_ascii_uppercase()).is_some());
+        }
+        assert!(builtins::find("ranks_prefix").is_none());
+        assert!(builtins::find("player_").is_none());
+        assert!(builtins::find("short").is_none());
+    }
 }
 
 mod wire {
@@ -136,6 +201,35 @@ mod wire {
         use pumpkin_pie::protocol::MAX_MESSAGE_BYTES;
         assert_eq!(
             encode(&"x".repeat(MAX_MESSAGE_BYTES)),
+            Err(ProtocolError::TooLarge)
+        );
+    }
+
+    #[test]
+    fn batch_encoder_matches_response_encoding_and_enforces_limit() {
+        use pumpkin_pie::protocol::{BatchEncoder, MAX_MESSAGE_BYTES, ResolvedLine};
+
+        let results = vec![
+            ResolvedLine {
+                text: "hello \"world\"".into(),
+                unresolved: vec!["foo".into()],
+            },
+            ResolvedLine {
+                text: "42".into(),
+                unresolved: vec![],
+            },
+        ];
+        let mut encoder = BatchEncoder::new(MAX_MESSAGE_BYTES, 128).unwrap();
+        for line in &results {
+            encoder.push(line).unwrap();
+        }
+        let streamed = encoder.finish().unwrap();
+        let expected = encode(&Response::success(Success::ResolvedBatch { results })).unwrap();
+        assert_eq!(streamed, expected);
+
+        let mut tiny = BatchEncoder::new(50, 50).unwrap();
+        assert_eq!(
+            tiny.push_parts("this is definitely too long for 50 bytes", &[]),
             Err(ProtocolError::TooLarge)
         );
     }

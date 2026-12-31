@@ -5,6 +5,8 @@
 //! `%player_has_permission:some.node%` is one token. Anything that does not fit
 //! that shape is left alone, and there is no escape for a literal percent sign.
 
+use std::collections::{HashMap, HashSet};
+
 /// A placeholder occurrence found in a string.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Token {
@@ -40,11 +42,13 @@ fn is_arg_char(byte: u8) -> bool {
     is_id_char(byte) || matches!(byte, b'.' | b'-' | b':' | b'/')
 }
 
-/// Reads the token starting at `start`, returning it and the index after it.
+/// Reads the token starting at `start`, returning borrowed slices and the index
+/// after it.
 ///
 /// Scanning stops on any non-ASCII byte, and no byte of a multi-byte character
 /// is ASCII, so every index this returns lands on a character boundary.
-fn scan(bytes: &[u8], start: usize) -> Option<(Token, usize)> {
+fn scan_raw(text: &str, start: usize) -> Option<(&str, Option<&str>, usize)> {
+    let bytes = text.as_bytes();
     let mut index = start + 1;
     if index >= bytes.len() || !is_id_start(bytes[index]) {
         return None;
@@ -53,42 +57,48 @@ fn scan(bytes: &[u8], start: usize) -> Option<(Token, usize)> {
     while index < bytes.len() && is_id_char(bytes[index]) {
         index += 1;
     }
-    let id = String::from_utf8_lossy(&bytes[id_start..index]).into_owned();
+    let id_end = index;
 
-    let mut argument = None;
+    let mut arg_range = None;
     if index < bytes.len() && bytes[index] == b':' {
         index += 1;
         let arg_start = index;
         while index < bytes.len() && is_arg_char(bytes[index]) {
             index += 1;
         }
-        argument = Some(String::from_utf8_lossy(&bytes[arg_start..index]).into_owned());
+        arg_range = Some((arg_start, index));
     }
 
     if index >= bytes.len() || bytes[index] != MARKER {
         return None;
     }
-    Some((Token { id, argument }, index + 1))
+    let id = &text[id_start..id_end];
+    let argument = arg_range.map(|(arg_start, arg_end)| &text[arg_start..arg_end]);
+    Some((id, argument, index + 1))
 }
 
 /// Returns every placeholder in `text`, in order and without duplicates.
 #[must_use]
 pub fn find(text: &str) -> Vec<Token> {
     let bytes = text.as_bytes();
+    if !bytes.contains(&MARKER) {
+        return Vec::new();
+    }
     let mut found: Vec<Token> = Vec::new();
+    let mut seen: HashSet<(&str, Option<&str>)> = HashSet::new();
     let mut index = 0;
 
-    while index < bytes.len() {
-        if bytes[index] != MARKER {
-            index += 1;
-            continue;
-        }
-        let Some((token, next)) = scan(bytes, index) else {
+    while let Some(offset) = bytes[index..].iter().position(|&b| b == MARKER) {
+        index += offset;
+        let Some((id, argument, next)) = scan_raw(text, index) else {
             index += 1;
             continue;
         };
-        if !found.contains(&token) {
-            found.push(token);
+        if seen.insert((id, argument)) {
+            found.push(Token {
+                id: id.to_owned(),
+                argument: argument.map(str::to_owned),
+            });
         }
         index = next;
     }
@@ -128,48 +138,60 @@ pub fn try_substitute(
     mut resolve: impl FnMut(&str, Option<&str>) -> Option<String>,
 ) -> Result<Substituted, OutputTooLarge> {
     let bytes = text.as_bytes();
+    if !bytes.contains(&MARKER) {
+        if text.len() > max_bytes {
+            return Err(OutputTooLarge);
+        }
+        return Ok(Substituted {
+            text: text.to_owned(),
+            unresolved: Vec::new(),
+        });
+    }
+
     let mut out = String::with_capacity(text.len().min(max_bytes));
     let mut unresolved: Vec<String> = Vec::new();
-    // A placeholder, and what it resolved to, so a repeat costs one lookup.
-    type Lookup = (String, Option<String>);
-
-    let mut memo: Vec<(Lookup, Option<String>)> = Vec::new();
+    let mut memo = TokenMemo::Empty;
     let mut index = 0;
 
     while index < bytes.len() {
         if bytes[index] != MARKER {
             let start = index;
-            while index < bytes.len() && bytes[index] != MARKER {
-                index += 1;
+            match bytes[index..].iter().position(|&b| b == MARKER) {
+                Some(offset) => index += offset,
+                None => index = bytes.len(),
             }
             append(&mut out, &text[start..index], max_bytes)?;
             continue;
         }
-        let Some((token, next)) = scan(bytes, index) else {
+        let token_start = index;
+        let Some((id, argument, next)) = scan_raw(text, token_start) else {
             append(&mut out, "%", max_bytes)?;
             index += 1;
             continue;
         };
         index = next;
 
-        let key = (token.id.clone(), token.argument.clone());
-        let value = match memo.iter().find(|(seen, _)| *seen == key) {
-            Some((_, value)) => value.clone(),
-            None => {
-                let value = resolve(&token.id, token.argument.as_deref());
-                memo.push((key, value.clone()));
-                value
-            }
-        };
-
-        match value {
-            Some(value) => append(&mut out, &value, max_bytes)?,
-            None => {
-                append(&mut out, &token.source(), max_bytes)?;
-                if !unresolved.contains(&token.id) {
-                    unresolved.push(token.id);
-                }
-            }
+        let key = (id, argument);
+        if let Some(cached) = memo.get(key) {
+            emit_token(
+                &mut out,
+                &mut unresolved,
+                id,
+                &text[token_start..next],
+                cached,
+                max_bytes,
+            )?;
+        } else {
+            let value = resolve(id, argument);
+            emit_token(
+                &mut out,
+                &mut unresolved,
+                id,
+                &text[token_start..next],
+                value.as_deref(),
+                max_bytes,
+            )?;
+            memo.insert(key, value);
         }
     }
 
@@ -177,6 +199,136 @@ pub fn try_substitute(
         text: out,
         unresolved,
     })
+}
+
+/// Async single-pass variant of [`try_substitute`].
+///
+/// Scans `text` once, resolves each distinct placeholder asynchronously once,
+/// and substitutes directly without exceeding `max_bytes`.
+pub async fn try_substitute_async(
+    text: &str,
+    max_bytes: usize,
+    mut resolve: impl AsyncFnMut(&str, Option<&str>) -> Option<String>,
+) -> Result<Substituted, OutputTooLarge> {
+    let bytes = text.as_bytes();
+    if !bytes.contains(&MARKER) {
+        if text.len() > max_bytes {
+            return Err(OutputTooLarge);
+        }
+        return Ok(Substituted {
+            text: text.to_owned(),
+            unresolved: Vec::new(),
+        });
+    }
+
+    let mut out = String::with_capacity(text.len().min(max_bytes));
+    let mut unresolved: Vec<String> = Vec::new();
+    let mut memo = TokenMemo::Empty;
+    let mut index = 0;
+
+    while index < bytes.len() {
+        if bytes[index] != MARKER {
+            let start = index;
+            match bytes[index..].iter().position(|&b| b == MARKER) {
+                Some(offset) => index += offset,
+                None => index = bytes.len(),
+            }
+            append(&mut out, &text[start..index], max_bytes)?;
+            continue;
+        }
+        let token_start = index;
+        let Some((id, argument, next)) = scan_raw(text, token_start) else {
+            append(&mut out, "%", max_bytes)?;
+            index += 1;
+            continue;
+        };
+        index = next;
+
+        let key = (id, argument);
+        if let Some(cached) = memo.get(key) {
+            emit_token(
+                &mut out,
+                &mut unresolved,
+                id,
+                &text[token_start..next],
+                cached,
+                max_bytes,
+            )?;
+        } else {
+            let value = resolve(id, argument).await;
+            emit_token(
+                &mut out,
+                &mut unresolved,
+                id,
+                &text[token_start..next],
+                value.as_deref(),
+                max_bytes,
+            )?;
+            memo.insert(key, value);
+        }
+    }
+
+    Ok(Substituted {
+        text: out,
+        unresolved,
+    })
+}
+
+type TokenKey<'a> = (&'a str, Option<&'a str>);
+
+enum TokenMemo<'a> {
+    Empty,
+    One(TokenKey<'a>, Option<String>),
+    Many(HashMap<TokenKey<'a>, Option<String>>),
+}
+
+impl<'a> TokenMemo<'a> {
+    fn get(&self, key: TokenKey<'a>) -> Option<Option<&str>> {
+        match self {
+            Self::Empty => None,
+            Self::One(first_key, value) => (*first_key == key).then_some(value.as_deref()),
+            Self::Many(map) => map.get(&key).map(Option::as_deref),
+        }
+    }
+
+    fn insert(&mut self, key: TokenKey<'a>, value: Option<String>) {
+        match self {
+            Self::Empty => *self = Self::One(key, value),
+            Self::One(first_key, first_value) => {
+                if *first_key == key {
+                    *first_value = value;
+                    return;
+                }
+                let mut map = HashMap::with_capacity(4);
+                map.insert(*first_key, first_value.take());
+                map.insert(key, value);
+                *self = Self::Many(map);
+            }
+            Self::Many(map) => {
+                map.insert(key, value);
+            }
+        }
+    }
+}
+
+fn emit_token(
+    out: &mut String,
+    unresolved: &mut Vec<String>,
+    id: &str,
+    raw: &str,
+    value: Option<&str>,
+    max_bytes: usize,
+) -> Result<(), OutputTooLarge> {
+    match value {
+        Some(value) => append(out, value, max_bytes),
+        None => {
+            append(out, raw, max_bytes)?;
+            if !unresolved.iter().any(|seen| seen == id) {
+                unresolved.push(id.to_owned());
+            }
+            Ok(())
+        }
+    }
 }
 
 fn append(out: &mut String, value: &str, max_bytes: usize) -> Result<(), OutputTooLarge> {

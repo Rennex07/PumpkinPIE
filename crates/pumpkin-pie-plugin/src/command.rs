@@ -136,13 +136,11 @@ impl CommandSuggestionHandler for PieSuggestions {
         let start = typed.rfind('%').map_or(typed.len(), |index| index + 1);
         let prefix = typed[start..].to_ascii_lowercase();
 
-        let values = plugin::registered()
+        let values = plugin::suggest_placeholders(&prefix, MAX_SUGGESTIONS)
             .into_iter()
-            .filter(|entry| entry.id.starts_with(&prefix))
-            .take(MAX_SUGGESTIONS)
-            .map(|entry| CommandSuggestion {
-                value: format!("%{}%", entry.id),
-                tooltip: Some(TextComponent::text(&entry.description)),
+            .map(|(id, description)| CommandSuggestion {
+                value: format!("%{id}%"),
+                tooltip: Some(TextComponent::text(description)),
             })
             .collect();
 
