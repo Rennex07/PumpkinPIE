@@ -19,4 +19,6 @@ crate-type = ["cdylib"]
 [dependencies]
 pumpkin-pie = { path = "../pumpkin-pie" }
 pumpkin-plugin-api.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 tracing.workspace = true

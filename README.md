@@ -100,10 +100,18 @@ Full setup, including the exact version to pin: [docs/consuming.md](docs/consumi
 
 Download `pumpkin_pie_plugin.wasm` from the
 [releases page](https://github.com/Rennex07/PumpkinPIE/releases) and drop it into your Pumpkin
-server's `plugins/` folder. That is the whole install. Start the server and you should see:
+server's `plugins/` folder. Approve access to the plugin's data directory for language packs.
+For an unattended server, add these permissions to the PumpkinPIE entry in `pumpkin.toml`.
+
+```toml
+[plugins.overrides.PumpkinPIE]
+allowed_permissions = ["fs.read.data", "fs.write.data"]
+```
+
+On startup, look for this message in the server log.
 
 ```
-[INFO] PumpkinPIE 0.2.5 ready with 11 built in placeholders
+[INFO] PumpkinPIE 2.0.0 ready with 30 built in placeholders
 ```
 
 This build targets Pumpkin 0.3.0 with the v0.2 plugin API and WASIp3.
@@ -209,10 +217,45 @@ operators included.
 | `/pie parse <text>` | Resolves `<text>` and prints the result |
 | `/pie` | Prints the usage line and every placeholder |
 | `/pie expansions` | Lists registered expansions and who owns them |
+| `/pie reload` | Rescans language packs. Also requires `PumpkinPIE:reload` (op level 3 by default) |
 
 `/pie parse` reports what it could not resolve as a **red error line** and returns a non-zero
 result, so it doubles as a way to check a config. Tab completion offers `%id%` values, up to 20 at
 a time.
+
+## Language packs
+
+PumpkinPIE uses Pumpkin's i18n API for help, expansion summaries, completion tooltips and
+command errors. Players can switch client languages without reconnecting. The console uses
+English. Placeholder IDs, resolved text and the IPC protocol stay unchanged.
+
+At startup, PumpkinPIE creates missing [English](assets/lang/en_us.json) and
+[Simplified Chinese](assets/lang/zh_cn.json) templates in `plugins/data/PumpkinPIE/lang/`.
+It preserves existing files. To add a language, copy a template or create a partial file
+such as `fr.json` in that directory.
+
+```json
+{
+  "builtin.player_name": "Nom du joueur",
+  "parse.unresolved": "Paramètres non résolus : {ids}",
+  "reload.success": "Langues rechargées : {count}"
+}
+```
+
+Run `/pie reload` in game or `pie reload` in the console after adding, editing or deleting
+files. The command scans the directory without restarting the server, recompiling the plugin
+or resetting expansions and caches. It never writes files. Pumpkin registers command and
+permission descriptions once at startup using the English pack.
+
+- For each key, a client using `fr-CA` tries `fr_ca.json`, `fr.json`, `en_us.json`, then
+  bundled English. Locale names ignore case and treat hyphens and underscores alike.
+- Use a flat JSON object with string values. Keep the template's named arguments, such as
+  `{id}`, `{description}` and `{ids}`. Translation keys are case-insensitive.
+- If a reload fails, the previous translations stay active. The log identifies invalid JSON,
+  duplicate keys or conflicting filenames. Fix the files and run the command again.
+  The limits are 256 files, 256 KiB per file and 8 MiB in total. Each translation can use up
+  to 32 KiB of UTF-8 text. If replacing arguments would exceed this limit, the message ends
+  with an ellipsis.
 
 ## License
 

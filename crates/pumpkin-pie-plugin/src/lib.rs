@@ -5,6 +5,7 @@
 //! `pumpkin-pie`, which is a plain library with no `init-plugin` export.
 
 pub mod command;
+mod language;
 mod plugin;
 
 pub use plugin::{PumpkinPie, expansion_summary, registered, resolve_line, server};

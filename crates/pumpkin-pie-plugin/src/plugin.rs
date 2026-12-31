@@ -29,9 +29,11 @@ use pumpkin_pie::protocol::{
 };
 use pumpkin_pie::{IpcMessage, PluginId};
 use pumpkin_plugin_api::{
-    Context, Player, Plugin, PluginMetadata, Result, Server, register_plugin,
+    Context, Player, Plugin, PluginMetadata, Result, Server, permissions, register_plugin,
 };
 use tracing::{info, warn};
+
+use crate::language::{ENGLISH, Language};
 
 /// Version reported by `ping`.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -464,13 +466,13 @@ pub fn registered() -> Vec<RegisteredPlaceholder> {
     entries
 }
 
-/// Returns up to `limit` placeholder ids and descriptions matching lowercase
-/// `prefix`, avoiding building the full registered list on tab completion.
-pub fn suggest_placeholders(prefix: &str, limit: usize) -> Vec<(String, &'static str)> {
-    let mut entries: Vec<(String, &'static str)> = builtins::BUILTINS
+/// Returns up to `limit` ids matching lowercase `prefix` and the source for
+/// each expansion. Builtins have no expansion source.
+pub fn suggest_placeholders(prefix: &str, limit: usize) -> Vec<(String, Option<String>)> {
+    let mut entries: Vec<(String, Option<String>)> = builtins::BUILTINS
         .iter()
         .filter(|builtin| builtin.id.starts_with(prefix))
-        .map(|builtin| (builtin.id.to_owned(), builtin.description))
+        .map(|builtin| (builtin.id.to_owned(), None))
         .collect();
 
     for expansion in lock(&state().registry).all() {
@@ -487,7 +489,10 @@ pub fn suggest_placeholders(prefix: &str, limit: usize) -> Vec<(String, &'static
         };
         for name in &expansion.names {
             if name.starts_with(name_prefix) {
-                entries.push((format!("{namespace}_{name}"), ""));
+                entries.push((
+                    format!("{namespace}_{name}"),
+                    Some(expansion.source.clone()),
+                ));
             }
         }
     }
@@ -500,22 +505,27 @@ pub fn suggest_placeholders(prefix: &str, limit: usize) -> Vec<(String, &'static
 
 /// One line per registered expansion, for `/pie`.
 pub fn expansion_summary() -> Vec<String> {
-    lock(&state().registry)
-        .all()
+    expansion_summary_for(&ENGLISH)
+}
+
+pub(crate) fn expansion_summary_for(lang: &Language) -> Vec<String> {
+    // Release the registry lock before calling Pumpkin's translation API.
+    let expansions: Vec<_> = lock(&state().registry).all().cloned().collect();
+    expansions
+        .into_iter()
         .map(|expansion| {
             let names = if expansion.names.is_empty() {
-                "answers anything".to_string()
+                lang.text("help.wildcard")
             } else {
-                expansion
-                    .names
-                    .iter()
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                expansion.names.into_iter().collect::<Vec<_>>().join(", ")
             };
-            format!(
-                "%{}%  from {}: {names}",
-                expansion.namespace, expansion.source
+            lang.format(
+                "help.expansion",
+                &[
+                    ("namespace", &expansion.namespace),
+                    ("source", &expansion.source),
+                    ("names", &names),
+                ],
             )
         })
         .collect()
@@ -741,11 +751,15 @@ impl Plugin for PumpkinPie {
             description: "Placeholder provider that other Pumpkin plugins resolve through"
                 .to_string(),
             dependencies: Vec::new(),
-            permissions: Vec::new(),
+            permissions: vec![
+                permissions::FS_READ_DATA.into(),
+                permissions::FS_WRITE_DATA.into(),
+            ],
         }
     }
 
     async fn on_load(&self, context: Context) -> Result<()> {
+        crate::language::install(&context.get_data_folder())?;
         let _ = state().server.set(context.get_server());
         crate::command::register(context).await;
         info!(

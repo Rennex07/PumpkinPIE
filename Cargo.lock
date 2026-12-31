@@ -226,6 +226,8 @@ version = "2.1.0"
 dependencies = [
  "pumpkin-pie",
  "pumpkin-plugin-api",
+ "serde",
+ "serde_json",
  "tracing",
 ]
 
