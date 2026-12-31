@@ -77,7 +77,7 @@ jobs:
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
           files: target/wasm32-wasip3/release/pumpkin_pie_plugin.wasm
-          body: "Updated for Pumpkin 0.3.0."
+          body: "Performance improvements and optimizations."
           fail_on_unmatched_files: true
 
       # The Market listing, updated from the same file that just became the
@@ -98,4 +98,4 @@ jobs:
           wasm-file: target/wasm32-wasip3/release/pumpkin_pie_plugin.wasm
           api-token: ${{ secrets.MARKET_API_TOKEN }}
           track: stable
-          release-notes: "Updated for Pumpkin 0.3.0."
+          release-notes: "Performance improvements and optimizations."
